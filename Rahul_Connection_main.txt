@@ -1,0 +1,258 @@
+
+Main.yml
+
+
+---
+- name: Orchestrate Database Pull and dynamic inventory
+  hosts: localhost
+  gather_facts: false
+  vars_files: 
+    - vars/default.yml
+
+  pre_tasks:
+    - name: Format host_list_check for query
+      set_fact:
+        host_query_maridb: "{{ host_query_maridb | default('') }}'{{ item }}',"
+      loop: "{{ host_list_check | default('') | split('\n') }}"
+
+    - name: Format host_list_query
+      set_fact:
+        host_list_query: "{{ host_query_maridb[:-1] }}"
+
+  tasks:
+    - name: Pull servers from MariaDB based on Survey Inputs
+      include_tasks: "../../MariaDB/get_hosts_details.yml"
+      vars:
+        database_view: "{{ database_view }}"
+        op_system_final: "{{ (op_system | lower == 'linux') | ternary( 'cmdb_ci_linux_server' , 'cmdb_ci_win_server' ) }}"
+        op_model: "{{ op_model }}"         
+        op_domain: "{{ op_domain }}"       
+        op_environment: "{{ op_environment }}"
+        
+    - name: Build dynamic inventory from MariaDB results
+      add_host:
+        name: "{{ host_check['SERV_host_name'] }}"
+        groups: "dynamic_{{ op_system | lower }}"
+        db_record: "{{ host_check }}"
+        network: "{{ network | default('N/A') }}"
+        op_model: "{{ op_model }}"
+        op_domain: "{{ op_domain }}"
+        op_environment: "{{ op_environment | default('N/A') }}"
+      loop: "{{ query_result['query_result'][0] | default([]) }}"
+      loop_control:
+        loop_var: host_check
+
+- name: Execute Linux Alive Checks
+  import_playbook: play_alive_linux.yml
+  when: "groups['dynamic_linux'] is defined"
+
+- name: Execute Windows Alive Checks
+  import_playbook: play_alive_windows.yml
+  when: "groups['dynamic_windows'] is defined"
+
+- name: Consolidate Results and Report
+  import_playbook: consolidate.yml
+
+
+==========================================
+
+Play_alive_linux.yml
+
+---
+- name: Playbook Linux Alive Validation
+  hosts: dynamic_linux
+  gather_facts: false
+  vars:
+    port: 22
+    os: Linux
+  
+  tasks:
+    - name: Initialize baseline variables
+      set_fact:
+        alive_status: "FAILED"
+        task1_output: "Pending"
+        task2_syntbot: "Pending"
+
+    - name: Test Linux Server Vitality
+      block:
+        - name: "Check if host is available on port SSH (22)"
+          wait_for:
+            host: "{{ inventory_hostname }}"
+            port: "{{ port }}"
+            connect_timeout: 3
+            timeout: 3
+            msg: "Fail to connect on port ssh(22) please check if service is running on {{ inventory_hostname }}"
+          delegate_to: localhost
+          register: task1_result
+
+        - name: Gathering facts to confirm OS responsiveness
+          setup:
+          become: true
+
+        - name: Log output for SYNTBOT
+          debug:
+            msg:
+              - "SYNTBOT_OUTPUT: SUCCESSFUL: {{ ansible_host | default(inventory_hostname) }} is up "
+              - "SYNTBOT_DISPLAY: server reboot: {{ '%Y-%m-%d %H:%M %Z' | strftime( ( ansible_date_time.epoch | int ) - ( ansible_uptime_seconds | int )  ) }} server time: {{ '%Y-%m-%d %H:%M %Z' | strftime( ( ansible_date_time.epoch | int )) }}"
+          register: task2_result
+
+        - name: Record Exact Task Success Outputs
+          set_fact:
+            alive_status: "SUCCESSFUL"
+            task1_output: "Connection Successful"
+            task2_syntbot: "{{ task2_result.msg | join(' | ') }}"
+
+      rescue:
+        - name: Record exact failure output for Task 1
+          set_fact:
+            task1_output: "{{ task1_result.msg | default(ansible_failed_result.msg) }}"
+            
+        - name: Log output for SYNTBOT
+          debug:
+            msg:
+              - "SYNTBOT_OUTPUT: FAILED: Task {{ ansible_failed_task.name }} failed"
+          register: task2_result_fail
+
+        - name: Record exact failure output for Task 2
+          set_fact:
+            task2_syntbot: "{{ task2_result_fail.msg | join(' | ') }}"
+
+====================================================
+
+Play_Alive_Windows.yml
+
+---
+- name: Playbook Windows Alive Validation
+  hosts: dynamic_windows
+  gather_facts: false
+  vars:
+    port: 5985
+    os: Windows
+
+  tasks:
+    - name: Initialize baseline variables
+      set_fact:
+        alive_status: "FAILED"
+        task1_output: "Pending"
+        task2_syntbot: "Pending"
+
+    - name: Test Windows Server Vitality
+      block:
+        - name: Check if host winrm available port 5985
+          wait_for:
+            host: "{{ inventory_hostname }}"
+            port: "{{ port }}"
+            connect_timeout: 3
+            timeout: 3
+          delegate_to: localhost
+          register: task1_result
+
+        - name: Gathering facts to confirm OS responsiveness
+          setup:
+
+        - name: Log output for SYNTBOT
+          debug:
+            msg:
+              - "SYNTBOT_OUTPUT: SUCCESSFUL: {{ ansible_host | default(inventory_hostname) }} is up "
+              - "SYNTBOT_DISPLAY: server reboot: {{ ansible_lastboot | default('N/A') }} UTC{{ ansible_date_time.tz_offset | default('') }} server time: {{ ansible_date_time.date | default('') }} {{ ansible_date_time.time | default('') }} UTC{{ ansible_date_time.tz_offset | default('') }}"
+          register: task2_result
+
+        - name: Record Exact Task Success Outputs
+          set_fact:
+            alive_status: "SUCCESSFUL"
+            task1_output: "Connection Successful"
+            task2_syntbot: "{{ task2_result.msg | join(' | ') }}"
+
+      rescue:
+        - name: Record exact failure output for Task 1
+          set_fact:
+            task1_output: "{{ task1_result.msg | default(ansible_failed_result.msg) }}"
+            
+        - name: Log output for SYNTBOT
+          debug:
+            msg:
+              - "SYNTBOT_OUTPUT: FAILED: Task {{ ansible_failed_task.name }} failed"
+          register: task2_result_fail
+
+        - name: Record exact failure output for Task 2
+          set_fact:
+            task2_syntbot: "{{ task2_result_fail.msg | join(' | ') }}"
+
+
+=================================================
+
+Consolidate.yml
+
+---
+- name: Consolidate data and send report
+  hosts: localhost
+  gather_facts: false
+  vars_files: 
+    - vars/default.yml
+
+  pre_tasks:
+    - name: Aggregate Linux and Windows results with Task 1 & Task 2 outputs
+      set_fact:
+        consolidated_results: >-
+          {{
+            consolidated_results | default([]) + 
+            [ hostvars[item]['db_record'] | combine({
+              'task1_output': hostvars[item]['task1_output'] | default(''),
+              'task2_syntbot': hostvars[item]['task2_syntbot'] | default(''),
+              'state': hostvars[item]['alive_status'] | default('FAILED'),
+              'os': hostvars[item]['os'] | default(''),
+              'port': hostvars[item]['port'] | default(''),
+              'op_model': hostvars[item]['op_model'] | default(''),
+              'op_domain': hostvars[item]['op_domain'] | default(''),
+              'in_0bc7': hostvars[item]['in_0bc7'] | default('False'),
+              'in_0bc7_dmz': hostvars[item]['in_0bc7_dmz'] | default('False'),
+              'groups': hostvars[item]['groups'] | default('')
+            }) ]
+          }}
+      loop: "{{ groups['dynamic_linux'] | default([]) + groups['dynamic_windows'] | default([]) }}"
+
+  tasks:
+    - name: Create directory if it does not exist
+      file:
+        path: "{{ output_dir }}"
+        state: directory
+        mode: '0755'
+  
+    - name: Create empty CSV for reporting to SFS
+      copy:
+        content: "{{ csv_headers }}"
+        dest: "{{ output_dir }}/{{ dest_filename }}"
+        
+    - name: Build CSV mapping Task 1 into Port_info and Task 2 into Status
+      lineinfile:
+        path: "{{ output_dir }}/{{ dest_filename }}"
+        insertafter: EOF
+        state: present
+        line: >-
+          {{ tower_job_id | default('') }},{{ item.SERV_host_name | default('') }},{{ item.SERV_ip_address | default('') }},{{ item.op_model | default('') }},{{ item.op_domain | default('') }},{{ item.SERV_os | default('') | replace('"', ' ') }},{{ item.os | default('') }},{{ item.port | default('') }},{{ item.state | default('') }},{{ item.op_environment | default('') }},"{{ item.task1_output | default('') | replace('"', "'") }}",{{ item.ansible_user | default('') }},"{{ item.groups | default('') }}","{{ item.task2_syntbot | default('') | replace('"', "'") }}",{{ item.SERV_u_network_zone | default('') }},{{ item.in_0bc7 | default('False') }},{{ item.in_0bc7_dmz | default('False') }},{{ item.network | default('') }}
+      loop: "{{ consolidated_results | default([]) }}"
+
+    - name: Send the email with the report
+      mail:
+        host: "{{ mail_vars.host }}"
+        port: "{{ mail_vars.port }}"
+        from: "{{ mail_vars.from }}"
+        to: "{{ email_to | replace(' ', '') | split(',') }}"
+        subtype: html
+        subject: "{{ op_system | default('N/A') }} - {{ op_domain | default('N/A') }} - Connectivity report notification"
+        attach:
+          - "{{ output_dir }}/{{ dest_filename }}"
+        body: |
+            <p>This mail is to notify about the connection status report.</p>
+            <h2>Execution details:</h2>
+            <p><strong>Job ID:</strong> {{ tower_job_id | default('N/A') }}</p>
+            <p><strong>Start Time:</strong> {{ start_time_execution | default('N/A') }}</p>
+            <p><strong>Finish Time:</strong> {{ now(utc=true,fmt='%Y-%m-%d %H:%M:%S') }}</p>
+            <p>Please find the consolidated CSV report attached.</p>
+      register: mail_result
+
+    - name: Check if the email is sent
+      debug:
+         var: mail_result
+      failed_when: "'failed' in mail_result and mail_result.failed == true"
+
