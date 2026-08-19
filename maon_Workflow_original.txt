@@ -1,0 +1,742 @@
+Workflow 
+
+Start >> Get-Hosts-From-Inventory ( awx_get_hosts_from_inventory.yml ) >> Connectivity report (main.yml) >> Consolidate (consolidate.yml)
+
+
+Awx_get_hosts_from_inventory.yml
+
+---
+- name: Get all hosts in the inventory
+  hosts: localhost
+  gather_facts: false
+
+  tasks:
+    - debug:
+        msg: "{{ groups['all'] }}"
+
+    - name: Aggregating all info for {{ inventory }}
+      set_stats:
+        data: >-
+          {{
+            {
+              ('inventory_' ~ (awx_inventory_name  | replace('-','_') | lower) ): ( groups['all'] | default ([]) )
+            }
+          }}
+
+—-------------------------------------------------------------------------------------------------------------------
+
+Main.yml
+
+---
+- hosts: localhost
+  vars_files: 
+    - vars/default.yml
+
+  pre_tasks:
+    # - set_fact:
+    #     host_query_maridb: "'',"
+        
+    - name: Format host_list_check for query
+      set_fact:
+        host_query_maridb: "{{host_query_maridb | default('') }}'{{ item }}',"
+      loop: "{{ host_list_check | default('') | split('\n') }}"
+      # loop: "{{ host_list_check | default('') | regex_findall('[^\n]+') }}"
+
+    - name: Format host_list_check for query
+      set_fact:
+        host_list_query: "{{ host_query_maridb[:-1] }}"
+
+  tasks:
+    - name: Include task mariadb
+      include_tasks: "../MariaDB/get_hosts_details.yml"
+      vars:
+        database_view: "{{database_view}}"
+        op_system_final: "{{ (op_system | lower == 'linux') | ternary( 'cmdb_ci_linux_server' , 'cmdb_ci_win_server' ) }}"
+        op_model: "{{op_model}}"
+        op_environment: "{{op_environment}}"
+        
+    - name: Process query output
+      include_tasks: "check_port_connectivity_{{ op_system | lower }}.yml"
+      loop: "{{ query_result['query_result'][0] }}"
+      loop_control:
+        loop_var: host_check
+
+    - name: Aggregating DB info
+      set_stats:
+        data:
+          mariadb_host: "{{ mariadb_host }}"
+          mariadb_name: "{{ mariadb_name }}"
+          mariadb_port: "{{ mariadb_port }}"
+          database_view: "{{ database_view }}"
+          op_environment: "{{ op_environment }}"
+          
+    - name: Set stats for consolidate
+      set_stats:
+        data: >-
+          {{
+            {
+              ('host_' ~ (op_system | lower) ~ '_' ~ (op_model | lower)  ~ '_' ~ (network | lower)): (connect_status | default ([])) ,
+              ('query_' ~ (op_system | lower) ~ '_' ~ (op_model | lower)  ~ '_' ~ (network | lower)): (query_result.executed_queries[0] | default('')),
+              ('row_' ~ (op_system | lower) ~ '_' ~ (op_model | lower)  ~ '_' ~ (network | lower)): (query_result.rowcount[0] | default(''))
+            }          }}
+
+=======================================================
+Extra Veriables
+
+
+
+mariadb_host: '{{ db_host }}'
+mariadb_name: '{{ db_name }}'
+mariadb_port: '{{ db_port }}'
+mariadb_username: '{{ db_usr }}'
+mariadb_password: '{{ db_auth }}'
+database_view: VIEW_BO_AC_SERVER
+
+
+
+—-----------------------------------------------------------------------------------------------
+
+check_port_connectivity_linux.yml 
+
+---
+
+- name: Start validation connection
+  set_fact:
+    host_name: "{{ host_check['SERV_host_name'] }}"
+    domain: "{{ host_check['SERV_dns_domain'] }}"
+    port_info: "Port is closed"
+    # ping: "Failed"
+    # state: "not_started"
+    # lin_groups: "Unable to retrieve groups due to port is closed or ping is failed"
+    os: Linux
+    port: 22
+    in_0bc7: false 
+    in_0bc7_dmz: false 
+
+- name: Check inventory 0BC7
+  set_fact:
+    in_0bc7: true
+  when: "{{ inventory_0bc7 | map('lower') | select('match', '^' ~ (host_name | lower) ~ '(\\.|$)') | list | length > 0 }}" 
+
+- name: Check inventory 0BC7 DMZ
+  set_fact:
+    in_0bc7_dmz: true
+  when: "{{ inventory_0bc7_dmz | map('lower') | select('match', '^' ~ (host_name | lower) ~ '(\\.|$)') | list | length > 0 }}" 
+
+- name: Check if port 22 is available in "{{ host_name }}"
+  wait_for:
+    host: "{{ host_name }}"
+    port: "{{ port }}"
+    state: started
+    timeout: 30
+  delegate_to: localhost
+  ignore_errors: true
+  register: port_check
+
+- name: Check port result
+  set_fact:
+    port_info: "Port is open"
+    # state: "started"
+  when: port_check.state is defined
+
+# - name: LINUX - Ping to servers in "{{ host_name }}"
+#   ping:
+#   delegate_to: "{{ host_name }}"
+#   ignore_unreachable: true
+#   ignore_errors: true
+#   register: ping_checks
+#   timeout: 10
+#   when: port_info == "Port is open"
+
+# - name: Check ping result Success
+#   set_fact:
+#     ping: "Success"
+#     ping_msg: "Success"
+#   when: ping_checks.ping | default('') == 'pong'
+
+# - name: Check ping result Failed
+#   set_fact:
+#     ping_msg: "{{ ping_checks.msg | default ('Failed - Verify host connectivity, SSH access and review the complete task output for further diagnostics') | regex_replace('[\\r\\n\\t]+','') | replace(',',';') }}"
+#   when: not ping_checks.ping | default('') == 'pong'
+  
+# - name: Check ping msg to change error due to python version
+#   set_fact:
+#     ping_msg: "The server does not support scanning due old python version"
+#     lin_groups: "The server does not support scanning due old python version"
+#   when: '"ansible-core requires a minimum of Python" in ping_msg'
+
+# - name: Check ping msg to change error due to network, authentication, or remote host configuration issues
+#   set_fact:
+#     ping_msg: "{{ 'SSH connection failed due to network, authentication, remote host configuration issues' | regex_replace('[\\r\\n\\t]+','') | replace(',',';') }}"
+#     lin_groups: "{{ 'SSH connection failed due to network, authentication, remote host configuration issues' | regex_replace('[\\r\\n\\t]+','') | replace(',',';') }}"
+#   when: '"The ping action failed to execute in the expected time frame" in ping_msg or "Invalid/incorrect password" in ping_msg or "MODULE FAILURE" in ping_msg or "Failed to connect to the host via ssh" in ping_msg or "Failed to create temporary directory" in ping_msg or "SSH connection failed" in ping_msg'
+
+# - name: Try to retrieve groups for current credential
+#   block:
+
+#   - name: Retrieve groups for current credential
+#     command: "groups {{ ansible_user }}"
+#     ignore_unreachable: true
+#     timeout: 10
+#     delegate_to: "{{ host_name }}"
+#     register: user_groups
+
+#   - name: Format groups info for success case
+#     set_fact:
+#       lin_groups: "{{ user_groups.stdout_lines | join(',') | regex_replace('[\\r\\n\\t]+','') | replace(',',';') | default('Error during retrieve groups') }}"
+
+#   rescue:
+
+#   - name: Format groups info for fail case
+#     set_fact:
+#       lin_groups: "{{ user_groups.msg | regex_replace('[\\r\\n\\t]+','') | replace(',',';') | default('Error during retrieve groups') }}"
+
+#   when: port_info == "Port is open" and ping == "Success"
+  
+- name: Process output connection
+  set_fact:
+    # connect_status: "{{ connect_status | default([]) + [ host_check | combine({'tower_job_id': tower_job_id,'port_info': port_info,'state': state,'ping': ping,'ping_msg': ping_msg,'groups': lin_groups, 'os': os,'port': port, 'op_model': op_model, 'op_domain': domain, 'op_environment': op_environment, 'ansible_user': ansible_user, 'in_0bc7': in_0bc7,'in_0bc7_dmz': in_0bc7_dmz,'network': network }) ]}}"
+    # connect_status: "{{ connect_status | default([]) + [ host_check | combine({'tower_job_id': tower_job_id,'port_info': port_info,'ping': ping,'ping_msg': ping_msg,'groups': lin_groups, 'os': os,'port': port, 'op_model': op_model, 'op_domain': domain, 'op_environment': op_environment, 'ansible_user': ansible_user, 'in_0bc7': in_0bc7,'in_0bc7_dmz': in_0bc7_dmz,'network': network,'date': ansible_date_time.date,'time': ansible_date_time.time }) ]}}"
+    connect_status: "{{ connect_status | default([]) + [ host_check | combine({'tower_job_id': tower_job_id,'port_info': port_info,'os': os,'port': port, 'op_model': op_model, 'op_domain': domain, 'op_environment': op_environment, 'ansible_user': ansible_user, 'in_0bc7': in_0bc7,'in_0bc7_dmz': in_0bc7_dmz,'network': network,'date': ansible_date_time.date,'time': ansible_date_time.time }) ]}}"
+
+
+—--------------------------------------------------------------------------------------
+
+check_port_connectivity_windows.yml
+
+---
+- name: Start validation connection
+  set_fact:
+    host_name: "{{ host_check['SERV_host_name'] }}"
+    domain: "{{ host_check['SERV_dns_domain'] }}"
+    port_info: "Port is closed"
+    # ping: "Failed"
+    # state: "not_started"
+    # win_groups: "Unable to retrieve groups due to port is closed or ping is failed"
+    os: Windows
+    port: 5985
+    in_0bc7_dmz: false
+    in_0bc7: false 
+
+- name: Check inventory 0BC7
+  set_fact:
+    in_0bc7: true
+  when: "{{ inventory_0bc7 | map('lower') | select('match', '^' ~ (host_name | lower) ~ '(\\.|$)') | list | length > 0 }}" 
+
+- name: Check inventory 0BC7 DMZ
+  set_fact:
+    in_0bc7_dmz: true
+  when: "{{ inventory_0bc7_dmz | map('lower') | select('match', '^' ~ (host_name | lower) ~ '(\\.|$)') | list | length > 0 }}" 
+
+- name: Check if port 5985 is available in "{{ host_name }}"
+  wait_for:
+    host: "{{ host_name }}"
+    port: "{{ port }}"
+    connect_timeout: 2
+    timeout: 2
+  delegate_to: localhost
+  ignore_errors: true
+  register: port_check
+
+- name: Check port result
+  set_fact:
+    port_info: "Port is open"
+    # state: "started"
+  when: port_check.state is defined
+
+# - name: Check connectivity to Windows hosts using win_ping in "{{ host_name }}"
+#   vars:
+#     ansible_connection: winrm
+#     ansible_winrm_transport: kerberos
+#     ansible_winrm_server_cert_validation: ignore
+#     ansible_port: 5985 # Specify port
+#     ansible_winrm_read_timeout_sec: 1200
+#     ansible_winrm_kerberos_delegation: true
+#     host: "{{ host_name }}"
+#     port: 5985
+#   ansible.windows.win_ping:
+#   delegate_to: "{{ host_name }}"
+#   ignore_unreachable: true
+#   ignore_errors: true
+#   register: ping_checks
+#   timeout: 10
+#   when: port_info == "Port is open"
+
+# - name: Check ping result Success
+#   set_fact:
+#     ping: "Success"
+#     ping_msg: "Success"
+#   when: ping_checks.ping | default('') == 'pong'
+
+# - name: Check ping result Failed
+#   set_fact:
+#     ping_msg: "{{ ping_checks.msg | default ('Failed - Verify host connectivity, WinRM access and review the complete task output for further diagnostics') | regex_replace('[\\r\\n\\t]+','') | replace(',',';') }}"
+#   when: not ping_checks.ping | default('') == 'pong'
+
+# - name: Check ping msg to change error due to Kerberos Authentication Failure
+#   set_fact:
+#     ping_msg: "Ping failure due to authentication configuration issues"
+#     win_groups: "Ping failure due to authentication configuration issues"
+#   when: '"kerberos" in ping_msg'
+
+# - name: Check ping msg to change error due to ping timeout
+#   set_fact:
+#     ping_msg: "Ping failed to execute within expected time frame"
+#     win_groups: "Ping failed to execute within expected time frame"
+#   when: '"The ansible.windows.win_ping action failed to execute in the expected time frame" in ping_msg'
+  
+# - name: Check ping msg to change error due to python version
+#   set_fact:
+#     ping_msg: "The server does not support scanning due old python version"
+#     win_groups: "The server does not support scanning due old python version"
+#   when: '"ansible-core requires a minimum of Python" in ping_msg'
+
+# - name: Try to retrieve groups for current credential
+#   block:
+
+#   - name: Retrieve groups for current credential
+#     vars:
+#       ansible_connection: winrm
+#       ansible_winrm_transport: kerberos
+#       ansible_winrm_server_cert_validation: ignore
+#       ansible_port: 5985 # Specify port
+#       ansible_winrm_read_timeout_sec: 1200
+#       ansible_winrm_kerberos_delegation: true
+#       host: "{{ host_name }}"
+#       port: 5985
+#     win_shell: |
+#       $User = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+#       $Groups = $User.Groups | ForEach-Object { (New-Object System.Security.Principal.SecurityIdentifier($_)).Translate([System.Security.Principal.NTAccount]).Value }
+#       $Groups
+#     ignore_unreachable: true
+#     delegate_to: "{{ host_name }}"
+#     timeout: 10
+#     register: user_groups
+
+#   - name: Format groups info for success case
+#     set_fact:
+#       win_groups: "{{ user_groups.stdout_lines | join(',') | regex_replace('[\\r\\n\\t]+','') | replace(',',';') | default('Error during retrieve groups') }}"
+
+#   rescue:
+
+#   - name: Format groups info for fail case
+#     set_fact:
+#       win_groups: "{{ user_groups.msg | regex_replace('[\\r\\n\\t]+','') | replace(',',';') | default('Error during retrieve groups') }}"
+
+#   when: port_info == "Port is open" and ping == "Success"
+  
+- name: Process output connection
+  set_fact:
+    # connect_status: "{{ connect_status | default([]) + [ host_check | combine({'tower_job_id': tower_job_id,'port_info': port_info,'state': state,'ping': ping,'ping_msg': ping_msg,'groups': win_groups,'os': os,'port': port, 'op_model': op_model, 'op_domain': domain, 'op_environment': op_environment, 'ansible_user': ansible_user, 'in_0bc7': in_0bc7, 'in_0bc7_dmz': in_0bc7_dmz,'network': network }) ]}}"
+    # connect_status: "{{ connect_status | default([]) + [ host_check | combine({'tower_job_id': tower_job_id,'port_info': port_info,'ping': ping,'ping_msg': ping_msg,'groups': win_groups,'os': os,'port': port, 'op_model': op_model, 'op_domain': domain, 'op_environment': op_environment, 'ansible_user': ansible_user, 'in_0bc7': in_0bc7, 'in_0bc7_dmz': in_0bc7_dmz,'network': network,'date': ansible_date_time.date,'time': ansible_date_time.time }) ]}}"
+    connect_status: "{{ connect_status | default([]) + [ host_check | combine({'tower_job_id': tower_job_id,'port_info': port_info,'os': os,'port': port, 'op_model': op_model, 'op_domain': domain, 'op_environment': op_environment, 'ansible_user': ansible_user, 'in_0bc7': in_0bc7, 'in_0bc7_dmz': in_0bc7_dmz,'network': network,'date': ansible_date_time.date,'time': ansible_date_time.time }) ]}}"
+
+
+==============================================================
+
+consolidate.yml 
+
+---
+- hosts: localhost
+  vars_files: 
+    - vars/default.yml
+    
+  pre_tasks:
+
+    - name: Format host_list_check for query
+      set_fact:
+        host_list_scan: "{{ host_linux_restricted_dmz | default([]) + host_windows_restricted_dmz | default([]) + host_linux_standard_dmz | default([]) + host_windows_standard_dmz | default([]) + host_linux_restricted_lan | default([]) + host_windows_restricted_lan | default([]) + host_linux_standard_lan | default([]) + host_windows_standard_lan | default([]) }}"
+        row_win_nres_lan: "{{ row_windows_standard_lan | default(0) }}" 
+        row_win_res_lan: "{{ row_windows_restricted_lan | default(0) }}"
+        row_lin_nres_lan: "{{ row_linux_standard_lan | default(0) }}"
+        row_lin_res_lan:   "{{ row_linux_restricted_lan | default(0) }}"
+        row_win_nres_dmz: "{{ row_windows_standard_dmz | default(0) }}" 
+        row_win_res_dmz: "{{ row_windows_restricted_dmz | default(0) }}"
+        row_lin_nres_dmz: "{{ row_linux_standard_dmz | default(0) }}"
+        row_lin_res_dmz:   "{{ row_linux_restricted_dmz | default(0) }}"
+
+  tasks:
+  
+    - name: Create directory if it does not exist
+      file:
+        path: "{{output_dir}}"
+        state: directory
+        mode: '0755'
+  
+    - name: Create empty CSV for reporting to SFS
+      copy:
+        content: "{{ csv_headers }}"
+        dest: "{{ output_dir}}/{{ dest_filename }}"
+      run_once: yes
+        
+    - name: Build CSV for connections
+      lineinfile:
+        path: "{{ output_dir }}/{{ dest_filename }}"
+        # line: "{{item.tower_job_id}}, {{ item.SERV_host_name }}, {{ item.SERV_ip_address }}, {{ item.op_model }}, {{ item.op_domain }}, {{ item.os }}, {{ item.SERV_os | replace('\"', ' ') }} , {{ item.port }} , {{ item.state }},  {{ item.ping }} ,  {{ item.ping_msg }} , {{ item.op_environment }}, {{ item.port_info }}, {{ item.ansible_user | default('') }}, \"{{ item.groups }}\",{{ item.SERV_operational_status }},{{ item.SERV_u_network_zone }},{{ item.in_0bc7 }},{{ item.in_0bc7_dmz }},{{ item.network }}"
+        line: "{{item.tower_job_id}}, {{ item.SERV_host_name }}, {{ item.SERV_ip_address }}, {{ item.op_model }}, {{ item.op_domain }}, {{ item.os }}, {{ item.SERV_os | replace('\"', ' ') }} , {{ item.port }} ,  {{ item.ping }} ,  {{ item.ping_msg }} , {{ item.op_environment }}, {{ item.port_info }}, {{ item.ansible_user | default('') }}, \"{{ item.groups }}\",{{ item.SERV_operational_status }},{{ item.SERV_u_network_zone }},{{ item.in_0bc7 }},{{ item.in_0bc7_dmz }},{{ item.network }},{{ item.date }},{{ item.time }}"
+        insertafter: EOF
+        state: present
+      loop: "{{ host_list_scan | default ([]) }}"
+      register: csv_file
+
+    - name: Send the email with the report
+      mail:
+        host: "{{ mail_vars.host }}"
+        port: "{{ mail_vars.port }}"
+        from: "{{ mail_vars.from }}"
+        to: "{{email_to | replace(' ', '') | split(',') }}"
+        subtype: html
+        subject: "{{ op_environment }} - Connectivity report notification"
+        attach:
+          - "{{ output_dir}}/{{ dest_filename }}"
+        body: |
+            <p>This mail is to notify about the connection status report.</p>
+
+            <h2>Database parameters</h2>
+            <p><strong>Host:</strong> {{ mariadb_host }}</p>
+            <p><strong>Name:</strong> {{ mariadb_name }}</p>
+            <p><strong>Port:</strong> {{ mariadb_port }}</p>
+            <p><strong>Database view:</strong> {{ database_view }}</p>
+
+            <h2>Execution results:</h2>
+            <p><strong>Finish Time:</strong> {{ now(utc=true,fmt='%Y-%m-%d %H:%M:%S') }}</p>
+            <p><strong>Job ID:</strong> {{tower_job_id}}</p>
+
+            {% if row_win_nres_lan | int != 0 %}
+            <h2>Windows - Standard - {{ op_environment }} - LAN</h2>
+            <p><strong>Executed query:</strong> {{ query_windows_standard_lan | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_win_nres_lan | default('') }}</p>
+            {% endif %}
+
+            {% if row_win_res_lan | int != 0 %}
+            <h2>Windows - Restricted - {{ op_environment }} - LAN</h2>
+            <p><strong>Executed query:</strong> {{ query_windows_restricted_lan | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_win_res_lan | default('') }}</p>
+            {% endif %}
+
+            {% if row_lin_nres_lan | int != 0 %}
+            <h2>Linux - Standard - {{ op_environment }} - LAN</h2>
+            <p><strong>Executed query:</strong> {{ query_linux_standard_lan | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_lin_nres_lan | default('') }}</p>
+            {% endif %}
+
+            {% if row_lin_res_lan | int != 0 %}
+            <h2>Linux - Restricted - {{ op_environment }} - LAN</h2>
+            <p><strong>Executed query:</strong> {{ query_linux_restricted_lan | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_lin_res_lan | default('') }}</p>
+            {% endif %}
+
+            {% if row_win_nres_dmz | int != 0 %}
+            <h2>Windows - Standard - {{ op_environment }} - DMZ</h2>
+            <p><strong>Executed query:</strong> {{ query_windows_standard_dmz | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_win_nres_dmz | default('') }}</p>
+            {% endif %}
+
+            {% if row_win_res_dmz | int != 0 %}
+            <h2>Windows - Restricted - {{ op_environment }} - DMZ</h2>
+            <p><strong>Executed query:</strong> {{ query_windows_restricted_dmz | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_win_res_dmz | default('') }}</p>
+            {% endif %}
+
+            {% if row_lin_nres_dmz | int != 0 %}
+            <h2>Linux - Standard - {{ op_environment }} - DMZ</h2>
+            <p><strong>Executed query:</strong> {{ query_linux_standard_dmz | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_lin_nres_dmz | default('') }}</p>
+            {% endif %}
+
+            {% if row_lin_res_dmz | int != 0 %}
+            <h2>Linux - Restricted - {{ op_environment }} - DMZ</h2>
+            <p><strong>Executed query:</strong> {{ query_linux_restricted_dmz | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_lin_res_dmz | default('') }}</p>
+            {% endif %}
+
+            <p>This is an automated mail sent from AAP. If you have any questions, do not reply to this mail and contact the indicated person or group.</p>
+
+      register: mail_result
+
+    - name: Check if the email is sent
+      debug:
+         var: mail_result
+      failed_when: "'failed' in mail_result and mail_result.failed == true"
+
+
+==========================================================
+
+consolidate_val.yml
+
+
+---
+- hosts: localhost
+  vars_files: 
+    - vars/default_val.yml
+    
+  pre_tasks:
+
+    - name: Format host_list_check for query
+      set_fact:
+        host_list_scan: "{{ host_linux_restricted_dmz | default([]) + host_windows_restricted_dmz | default([]) + host_linux_standard_dmz | default([]) + host_windows_standard_dmz | default([]) + host_linux_restricted_lan | default([]) + host_windows_restricted_lan | default([]) + host_linux_standard_lan | default([]) + host_windows_standard_lan | default([]) }}"
+        row_win_nres_lan: "{{ row_windows_standard_lan | default(0) }}" 
+        row_win_res_lan: "{{ row_windows_restricted_lan | default(0) }}"
+        row_lin_nres_lan: "{{ row_linux_standard_lan | default(0) }}"
+        row_lin_res_lan:   "{{ row_linux_restricted_lan | default(0) }}"
+        row_win_nres_dmz: "{{ row_windows_standard_dmz | default(0) }}" 
+        row_win_res_dmz: "{{ row_windows_restricted_dmz | default(0) }}"
+        row_lin_nres_dmz: "{{ row_linux_standard_dmz | default(0) }}"
+        row_lin_res_dmz:   "{{ row_linux_restricted_dmz | default(0) }}"
+
+  tasks:
+  
+    - name: Create directory if it does not exist
+      file:
+        path: "{{output_dir}}"
+        state: directory
+        mode: '0755'
+  
+    - name: Create empty CSV for reporting to SFS
+      copy:
+        content: "{{ csv_headers }}"
+        dest: "{{ output_dir}}/{{ dest_filename }}"
+      run_once: yes
+        
+    - name: Build CSV for connections
+      lineinfile:
+        path: "{{ output_dir }}/{{ dest_filename }}"
+        # line: "{{item.tower_job_id}}, {{ item.SERV_host_name }}, {{ item.SERV_ip_address }}, {{ item.op_model }}, {{ item.op_domain }}, {{ item.os }}, {{ item.SERV_os | replace('\"', ' ') }} , {{ item.port }} , {{ item.state }},  {{ item.ping }} ,  {{ item.ping_msg }} , {{ item.op_environment }}, {{ item.port_info }}, {{ item.ansible_user | default('') }}, \"{{ item.groups }}\",{{ item.SERV_operational_status }},{{ item.SERV_u_network_zone }},{{ item.in_0bc7 }},{{ item.in_0bc7_dmz }},{{ item.network }}"
+        # line: "{{item.tower_job_id}}, {{ item.SERV_host_name }}, {{ item.SERV_ip_address }}, {{ item.op_model }}, {{ item.op_domain }}, {{ item.os }}, {{ item.SERV_os | replace('\"', ' ') }} , {{ item.port }} ,  {{ item.ping }} ,  {{ item.ping_msg }} , {{ item.op_environment }}, {{ item.port_info }}, {{ item.ansible_user | default('') }}, \"{{ item.groups }}\",{{ item.SERV_operational_status }},{{ item.SERV_u_network_zone }},{{ item.in_0bc7 }},{{ item.in_0bc7_dmz }},{{ item.network }},{{ item.date }},{{ item.time }}"
+        line: "{{item.tower_job_id}}, {{ item.SERV_host_name }}, {{ item.SERV_ip_address }}, {{ item.op_model }}, {{ item.op_domain }}, {{ item.os }}, {{ item.SERV_os | replace('\"', ' ') }} , {{ item.port }} ,  {{ item.op_environment }}, {{ item.port_info }}, {{ item.ansible_user | default('') }},{{ item.SERV_operational_status }},{{ item.SERV_u_network_zone }},{{ item.in_0bc7 }},{{ item.in_0bc7_dmz }},{{ item.network }},{{ item.date }},{{ item.time }}"
+        insertafter: EOF
+        state: present
+      loop: "{{ host_list_scan | default ([]) }}"
+      register: csv_file
+
+    - name: Send the email with the report
+      mail:
+        host: "{{ mail_vars.host }}"
+        port: "{{ mail_vars.port }}"
+        from: "{{ mail_vars.from }}"
+        to: "{{email_to | replace(' ', '') | split(',') }}"
+        subtype: html
+        subject: "{{ op_environment }} - Connectivity report notification"
+        attach:
+          - "{{ output_dir}}/{{ dest_filename }}"
+        body: |
+            <p>This mail is to notify about the connection status report.</p>
+
+            <h2>Database parameters</h2>
+            <p><strong>Host:</strong> {{ mariadb_host }}</p>
+            <p><strong>Name:</strong> {{ mariadb_name }}</p>
+            <p><strong>Port:</strong> {{ mariadb_port }}</p>
+            <p><strong>Database view:</strong> {{ database_view }}</p>
+
+            <h2>Execution results:</h2>
+            <p><strong>Finish Time:</strong> {{ now(utc=true,fmt='%Y-%m-%d %H:%M:%S') }}</p>
+            <p><strong>Job ID:</strong> {{tower_job_id}}</p>
+
+            {% if row_win_nres_lan | int != 0 %}
+            <h2>Windows - Standard - {{ op_environment }} - LAN</h2>
+            <p><strong>Executed query:</strong> {{ query_windows_standard_lan | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_win_nres_lan | default('') }}</p>
+            {% endif %}
+
+            {% if row_win_res_lan | int != 0 %}
+            <h2>Windows - Restricted - {{ op_environment }} - LAN</h2>
+            <p><strong>Executed query:</strong> {{ query_windows_restricted_lan | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_win_res_lan | default('') }}</p>
+            {% endif %}
+
+            {% if row_lin_nres_lan | int != 0 %}
+            <h2>Linux - Standard - {{ op_environment }} - LAN</h2>
+            <p><strong>Executed query:</strong> {{ query_linux_standard_lan | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_lin_nres_lan | default('') }}</p>
+            {% endif %}
+
+            {% if row_lin_res_lan | int != 0 %}
+            <h2>Linux - Restricted - {{ op_environment }} - LAN</h2>
+            <p><strong>Executed query:</strong> {{ query_linux_restricted_lan | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_lin_res_lan | default('') }}</p>
+            {% endif %}
+
+            {% if row_win_nres_dmz | int != 0 %}
+            <h2>Windows - Standard - {{ op_environment }} - DMZ</h2>
+            <p><strong>Executed query:</strong> {{ query_windows_standard_dmz | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_win_nres_dmz | default('') }}</p>
+            {% endif %}
+
+            {% if row_win_res_dmz | int != 0 %}
+            <h2>Windows - Restricted - {{ op_environment }} - DMZ</h2>
+            <p><strong>Executed query:</strong> {{ query_windows_restricted_dmz | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_win_res_dmz | default('') }}</p>
+            {% endif %}
+
+            {% if row_lin_nres_dmz | int != 0 %}
+            <h2>Linux - Standard - {{ op_environment }} - DMZ</h2>
+            <p><strong>Executed query:</strong> {{ query_linux_standard_dmz | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_lin_nres_dmz | default('') }}</p>
+            {% endif %}
+
+            {% if row_lin_res_dmz | int != 0 %}
+            <h2>Linux - Restricted - {{ op_environment }} - DMZ</h2>
+            <p><strong>Executed query:</strong> {{ query_linux_restricted_dmz | default('') }}</p>
+            <p><strong>Total rows:</strong> {{ row_lin_res_dmz | default('') }}</p>
+            {% endif %}
+
+            <p>This is an automated mail sent from AAP. If you have any questions, do not reply to this mail and contact the indicated person or group.</p>
+
+      register: mail_result
+
+    - name: Check if the email is sent
+      debug:
+         var: mail_result
+      failed_when: "'failed' in mail_result and mail_result.failed == true"
+
+
+==================================================
+
+default.yml
+
+
+---
+python_scan_interpreter: "{{ python_scan_interpreter | default( ansible_python_interpreter ) }}"
+
+output_dir: "/tmp/{{tower_job_id}}/report/"
+dest_filename: "job_template_id_{{tower_job_id}}_report_connection{{ lookup('pipe', 'date +%Y%m%d') }}.csv"
+# csv_headers: "AAP_job_id_execution,Hostname,IP,Operational_Model,Domain,System_Class_Name,OS,Port_connection,State,Ping,Ping_msg,Environment,Port_info,Credential_Name,Groups,Status,Network Zones,0BC7,0BC7-DMZ,Type\n"
+csv_headers: "AAP_job_id_execution,Hostname,IP,Operational_Model,Domain,System_Class_Name,OS,Port_connection,Ping,Ping_msg,Environment,Port_info,Credential_Name,Groups,Status,Network Zones,0BC7,0BC7-DMZ,Type,Date,Time\n"
+start_time_execution: "{{ ansible_date_time.date }} {{ ansible_date_time.time }}"
+inventory_0bc7: ''
+inventory_0bc7_dmz: ''
+
+domain_list:
+  validation_lan: "'eu-i.airbus-i.corp','eu-v.airbus-v.corp','na-v.airbus-v.corp','res-i.airbus-i.corp','res-v.airbus-v.corp','sns-v.corp'"
+  production_lan: "'as.airbus.corp','bre.de.eu.airbus.corp','bux.de.eu.airbus.corp','de.eu.airbus.corp' ,'es.eu.airbus.corp','eu.airbus.corp','fr.eu.airbus.corp','ham.de.eu.airbus.corp','mgt.airbus.corp','na.airbus.corp','pipeline.uk.eu.airbus.corp','res.airbus.corp','sfs.corp','sns.corp','tls.fr.eu.airbus.corp','uk.eu.airbus.corp'"
+  validation_dmz: "'aiidmz.local','aivdmz.local'"
+  production_dmz: "'aidmz.local','sfsdmz.aidmz.local','sfsdmz.local'"
+
+dmz_scan: False
+
+mail_vars:
+  host: "smtp.airbus.corp"
+  port: 25
+  from: "noreply@airbus.com"
+
+
+==========================================
+
+default_val.yml
+
+
+
+---
+python_scan_interpreter: "{{ python_scan_interpreter | default( ansible_python_interpreter ) }}"
+
+output_dir: "/tmp/{{tower_job_id}}/report/"
+dest_filename: "job_template_id_{{tower_job_id}}_report_connection{{ lookup('pipe', 'date +%Y%m%d') }}.csv"
+# csv_headers: "AAP_job_id_execution,Hostname,IP,Operational_Model,Domain,System_Class_Name,OS,Port_connection,State,Ping,Ping_msg,Environment,Port_info,Credential_Name,Groups,Status,Network Zones,0BC7,0BC7-DMZ,Type\n"
+# csv_headers: "AAP_job_id_execution,Hostname,IP,Operational_Model,Domain,System_Class_Name,OS,Port_connection,Ping,Ping_msg,Environment,Port_info,Credential_Name,Groups,Status,Network Zones,0BC7,0BC7-DMZ,Type,Date,Time\n"
+csv_headers: "AAP_job_id_execution,Hostname,IP,Operational_Model,Domain,System_Class_Name,OS,Port_connection,Environment,Port_info,Credential_Name,Status,Network Zones,0BC7,0BC7-DMZ,Type,Date,Time\n"
+start_time_execution: "{{ ansible_date_time.date }} {{ ansible_date_time.time }}"
+inventory_0bc7: ''
+inventory_0bc7_dmz: ''
+
+domain_list:
+  validation_lan: "'eu-i.airbus-i.corp','eu-v.airbus-v.corp','na-v.airbus-v.corp','res-i.airbus-i.corp','res-v.airbus-v.corp','sns-v.corp'"
+  production_lan: "'as.airbus.corp','bre.de.eu.airbus.corp','bux.de.eu.airbus.corp','de.eu.airbus.corp' ,'es.eu.airbus.corp','eu.airbus.corp','fr.eu.airbus.corp','ham.de.eu.airbus.corp','mgt.airbus.corp','na.airbus.corp','pipeline.uk.eu.airbus.corp','res.airbus.corp','sfs.corp','sns.corp','tls.fr.eu.airbus.corp','uk.eu.airbus.corp'"
+  validation_dmz: "'aiidmz.local','aivdmz.local'"
+  production_dmz: "'aidmz.local','sfsdmz.aidmz.local','sfsdmz.local'"
+
+dmz_scan: False
+
+mail_vars:
+  host: "smtp.airbus-v.corp"
+  port: 25
+  from: "noreply@airbus.com"
+
+==========================================
+
+get_hosts_details.yml 
+
+---
+- name: Set default query
+  set_fact:
+    domain_query: "{{ domain_list[ op_environment | lower ~ '_' ~  network | lower ] }}"
+
+- name: Set default query
+  set_fact:
+    default_query: |-
+      SELECT SERV_host_name, SERV_ip_address, SERV_u_operational_model, SERV_dns_domain, SERV_os, SERV_operational_status, SERV_u_network_zone, SERV_dns_domain from {{ database_view }}
+      WHERE SERV_install_status = 'Installed'
+      AND SERV_operational_status = 'Operational'
+      AND ( SERV_u_hrd_c_op_team = 'ABC' OR SERV_u_hrd_c_op_team = 'ABC-OWN' OR SERV_u_hrd_c_op_team = 'ABC Azure' or SERV_u_hrd_c_op_team = 'ABC_Suspended' )
+      AND ( SERV_subcategory = 'STANDALONE' OR SERV_subcategory = 'VIRTUAL MACHINE' OR SERV_subcategory = 'Azure VM' )
+      AND NOT ( SERV_fqdn like 'frz%' OR SERV_fqdn like 'FRZ%' )
+      AND {{ (op_system | lower == 'linux') | ternary( "LOWER(SERV_os) like '%linux%'" , "( LOWER(SERV_os) like '%windows%201%' or LOWER(SERV_os) like '%windows%2008%' or LOWER(SERV_os) like '%windows%202%' )" ) }}
+      AND SERV_dns_domain NOT IN ( '2d79-tooling.aws.cloud.airbus.corp', 'ad4x.corp', 'aidmz.local', 'aiidmz.local', 'aivdmz.local', 'bdata.corp', 'eu.airbus.copr', 'hosting.apps.intra.corp', 'hq.corp', 'intra.corp', 'its.corp')
+      AND {{ (op_model | lower == 'restricted') | ternary( "LOWER(SERV_u_operational_model) = 'restricted'" , "LOWER(SERV_u_operational_model) != 'restricted'" ) }}
+      AND {{ "LOWER(SERV_dns_domain) IN (" + domain_query + ")" }}
+      AND NOT SERV_fqdn = ''
+      GROUP BY SERV_host_name
+  when: network | lower != 'dmz' and host_list_query | default('') == "''"
+
+- name: Set default query
+  set_fact:
+    default_query: |-
+      SELECT SERV_host_name, SERV_ip_address, SERV_u_operational_model, SERV_dns_domain, SERV_os, SERV_operational_status, SERV_u_network_zone, SERV_dns_domain from {{ database_view }}
+      WHERE SERV_install_status = 'Installed'
+      AND SERV_operational_status = 'Operational'
+      AND ( SERV_u_hrd_c_op_team = 'ABC' OR SERV_u_hrd_c_op_team = 'ABC-OWN' OR SERV_u_hrd_c_op_team = 'ABC Azure' or SERV_u_hrd_c_op_team = 'ABC_Suspended' )
+      AND ( SERV_subcategory = 'STANDALONE' OR SERV_subcategory = 'VIRTUAL MACHINE' OR SERV_subcategory = 'Azure VM' )
+      AND NOT ( SERV_fqdn like 'frz%' OR SERV_fqdn like 'FRZ%' )
+      AND {{ (op_system | lower == 'linux') | ternary( "LOWER(SERV_os) like '%linux%'" , "( LOWER(SERV_os) like '%windows%201%' or LOWER(SERV_os) like '%windows%2008%' or LOWER(SERV_os) like '%windows%202%' )" ) }}
+      AND SERV_dns_domain NOT IN ( '2d79-tooling.aws.cloud.airbus.corp', 'ad4x.corp', 'aidmz.local', 'aiidmz.local', 'aivdmz.local', 'bdata.corp', 'eu.airbus.copr', 'hosting.apps.intra.corp', 'hq.corp', 'intra.corp', 'its.corp')
+      AND {{ (op_model | lower == 'restricted') | ternary( "LOWER(SERV_u_operational_model) = 'restricted'" , "LOWER(SERV_u_operational_model) != 'restricted'" ) }}
+      AND {{ "LOWER(SERV_dns_domain) IN (" + domain_query + ")" }}
+      AND NOT SERV_fqdn = '' and SERV_host_name in ({{ host_list_query }})
+      GROUP BY SERV_host_name 
+  when: network | lower != 'dmz' and host_list_query | default('') != "''"
+
+- name: Set default query for DMZ case
+  set_fact:
+    default_query: |-
+      select SERV_host_name, SERV_ip_address, SERV_u_operational_model, SERV_dns_domain, SERV_os, SERV_operational_status, SERV_u_network_zone, SERV_dns_domain
+      FROM VIEW_BO_AC_SERVER
+      WHERE SERV_install_status = 'Installed'
+      and SERV_operational_status = 'Operational'
+      and ( SERV_u_hrd_c_op_team = 'ABC' OR SERV_u_hrd_c_op_team = 'ABC-OWN' OR SERV_u_hrd_c_op_team = 'ABC Azure' or SERV_u_hrd_c_op_team = 'ABC_Suspended' )
+      and ( SERV_subcategory = 'STANDALONE' OR SERV_subcategory = 'VIRTUAL MACHINE' OR SERV_subcategory = 'Azure VM' )
+      and ( SERV_fqdn like 'frz-%' OR SERV_fqdn like 'FRZ-%' )
+      and {{ (op_system | lower == 'linux') | ternary( "LOWER(SERV_os) like '%linux%'" , "( LOWER(SERV_os) like '%windows%201%' or LOWER(SERV_os) like '%windows%2008%' or LOWER(SERV_os) like '%windows%202%' )" ) }}
+      and {{ "LOWER(SERV_dns_domain) IN (" + domain_query + ")" }}
+      AND NOT SERV_fqdn = ''
+  when: network | lower == 'dmz' and host_list_query | default('') == "''"
+
+- name: Set default query for DMZ case
+  set_fact:
+    default_query: |-
+      select SERV_host_name, SERV_ip_address, SERV_u_operational_model, SERV_dns_domain, SERV_os, SERV_operational_status, SERV_u_network_zone, SERV_dns_domain
+      FROM VIEW_BO_AC_SERVER
+      WHERE SERV_install_status = 'Installed'
+      and SERV_operational_status = 'Operational'
+      and ( SERV_u_hrd_c_op_team = 'ABC' OR SERV_u_hrd_c_op_team = 'ABC-OWN' OR SERV_u_hrd_c_op_team = 'ABC Azure' or SERV_u_hrd_c_op_team = 'ABC_Suspended' )
+      and ( SERV_subcategory = 'STANDALONE' OR SERV_subcategory = 'VIRTUAL MACHINE' OR SERV_subcategory = 'Azure VM' )
+      and ( SERV_fqdn like 'frz-%' OR SERV_fqdn like 'FRZ-%' )
+      and {{ (op_system | lower == 'linux') | ternary( "LOWER(SERV_os) like '%linux%'" , "( LOWER(SERV_os) like '%windows%201%' or LOWER(SERV_os) like '%windows%2008%' or LOWER(SERV_os) like '%windows%202%' )" ) }}
+      and {{ "LOWER(SERV_dns_domain) IN (" + domain_query + ")" }}
+      AND NOT SERV_fqdn = '' and SERV_host_name in ({{ host_list_query }})
+  when: network | lower == 'dmz' and host_list_query | default('') != "''"
+
+- name: Obtain number of total entries
+  community.mysql.mysql_query:
+    login_host: "{{ mariadb_host }}"
+    login_user: "{{ mariadb_username }}"
+    login_password: "{{ mariadb_password }}"
+    login_db: "{{ mariadb_name }}"
+    login_port: "{{ mariadb_port }}"
+    query: "{{ mariadb_query | default( default_query ) }}"
+    config_file: ''
+    check_hostname: false
+  register: query_result
+  delegate_to: localhost
+
+- debug:
+    var: query_result['query_result'][0] | map ('extract', hostvars, 'varname') | list | unique 
+
