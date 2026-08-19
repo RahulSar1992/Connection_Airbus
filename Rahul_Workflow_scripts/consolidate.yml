@@ -1,0 +1,53 @@
+---
+- name: Consolidate data and send report
+  hosts: localhost
+  gather_facts: false
+  vars_files: 
+    - vars/default.yml
+
+  tasks:
+    - name: Create directory if it does not exist
+      file:
+        path: "{{ output_dir }}"
+        state: directory
+        mode: '0755'
+  
+    - name: Create empty CSV for reporting to SFS
+      copy:
+        content: "{{ csv_headers }}"
+        dest: "{{ output_dir }}/{{ dest_filename }}"
+        
+    - name: Append each host result directly to the CSV
+      lineinfile:
+        path: "{{ output_dir }}/{{ dest_filename }}"
+        insertafter: EOF
+        state: present
+        line: >-
+          {{ tower_job_id | default('') }},{{ hostvars[item]['db_record']['SERV_host_name'] | default('') }},{{ hostvars[item]['db_record']['SERV_ip_address'] | default('') }},{{ hostvars[item]['op_model'] | default('') }},{{ hostvars[item]['op_domain'] | default('') }},{{ hostvars[item]['db_record']['SERV_os'] | default('') | replace('"', ' ') }},{{ hostvars[item]['os'] | default('') }},{{ hostvars[item]['port'] | default('') }},{{ hostvars[item]['alive_status'] | default('FAILED') }},{{ hostvars[item]['op_environment'] | default('') }},"{{ hostvars[item]['task1_output'] | default('') | replace('"', "'") }}",{{ hostvars[item]['ansible_user'] | default('') }},"{{ hostvars[item]['groups'] | default('') }}","{{ hostvars[item]['task2_syntbot'] | default('') | replace('"', "'") }}",{{ hostvars[item]['db_record']['SERV_u_network_zone'] | default('') }},{{ hostvars[item]['in_0bc7'] | default('False') }},{{ hostvars[item]['in_0bc7_dmz'] | default('False') }},{{ hostvars[item]['network'] | default('') }}
+      loop: "{{ groups['dynamic_linux'] | default([]) + groups['dynamic_windows'] | default([]) }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Send the email with the report
+      mail:
+        host: "{{ mail_vars.host }}"
+        port: "{{ mail_vars.port }}"
+        from: "{{ mail_vars.from }}"
+        to: "{{ email_to | replace(' ', '') | split(',') }}"
+        subtype: html
+        subject: "{{ op_system | default('N/A') }} - {{ op_domain | default('N/A') }} - Connectivity report notification"
+        attach:
+          - "{{ output_dir }}/{{ dest_filename }}"
+        body: |
+            <p>This mail is to notify about the connection status report.</p>
+            <h2>Execution details:</h2>
+            <p><strong>Job ID:</strong> {{ tower_job_id | default('N/A') }}</p>
+            <p><strong>Start Time:</strong> {{ start_time_execution | default('N/A') }}</p>
+            <p><strong>Finish Time:</strong> {{ now(utc=true,fmt='%Y-%m-%d %H:%M:%S') }}</p>
+            <p>Please find the consolidated CSV report attached.</p>
+      register: mail_result
+
+    - name: Check if the email is sent
+      debug:
+         var: mail_result
+      failed_when: "'failed' in mail_result and mail_result.failed == true"

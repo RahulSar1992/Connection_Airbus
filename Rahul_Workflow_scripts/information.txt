@@ -1,0 +1,3 @@
+Source file: Connection_Airbus/Rahul_Workflow.txt
+Status: Extracted into the four YAML playbooks in this folder.
+Extracted code files: main.yml, play_alive_linux.yml, play_alive_windows.yml, and consolidate.yml.
