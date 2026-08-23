@@ -1,0 +1,70 @@
+---
+- name: Playbook Windows Alive Validation
+  hosts: dynamic_windows
+  serial: "{{ alive_serial | default(25) }}"
+  gather_facts: false
+  vars:
+    alive_serial: 25
+    port: 5985
+    os: Windows
+
+  tasks:
+    - name: Initialize baseline variables
+      set_fact:
+        alive_status: "FAILED"
+        task1_output: "Pending"
+        task2_syntbot: "Pending"
+
+    - name: Test Windows Server Vitality
+      block:
+        - name: Check if host winrm available port 5985
+          wait_for:
+            host: "{{ inventory_hostname }}"
+            port: "{{ port }}"
+            connect_timeout: 3
+            timeout: 3
+          delegate_to: localhost
+          register: task1_result
+
+        - name: Gathering facts to confirm OS responsiveness
+          setup:
+            # Limit the returned fact tree; the report uses only date/time and
+            # boot information from the minimal fact set.
+            gather_subset:
+              - min
+          register: facts_result
+          ignore_unreachable: true
+          ignore_errors: true
+
+        - name: Convert Windows fact-collection failure into a rescued result
+          fail:
+            msg: "{{ facts_result.msg | default('Unable to gather Windows facts') }}"
+          when: facts_result is failed or (facts_result.unreachable | default(false))
+
+        - name: Log output for SYNTBOT
+          debug:
+            msg:
+              - "SYNTBOT_OUTPUT: SUCCESSFUL: {{ ansible_host | default(inventory_hostname) }} is up "
+              - "SYNTBOT_DISPLAY: server reboot: {{ ansible_lastboot | default('N/A') }} UTC{{ ansible_date_time.tz_offset | default('') }} server time: {{ ansible_date_time.date | default('') }} {{ ansible_date_time.time | default('') }} UTC{{ ansible_date_time.tz_offset | default('') }}"
+          register: task2_result
+
+        - name: Record Exact Task Success Outputs
+          set_fact:
+            alive_status: "SUCCESSFUL"
+            task1_output: "Connection Successful"
+            task2_syntbot: "{{ task2_result.msg | join(' | ') }}"
+
+      rescue:
+        - name: Record exact failure output for Task 1
+          set_fact:
+            task1_output: "{{ task1_result.msg | default(ansible_failed_result.msg) }}"
+            
+        - name: Log output for SYNTBOT
+          debug:
+            msg:
+              - "SYNTBOT_OUTPUT: FAILED: Task {{ ansible_failed_task.name }} failed"
+          register: task2_result_fail
+
+        - name: Record exact failure output for Task 2
+          set_fact:
+            task2_syntbot: "{{ task2_result_fail.msg | join(' | ') }}"
