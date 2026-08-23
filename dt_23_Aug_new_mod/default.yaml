@@ -1,0 +1,34 @@
+# Static defaults for the memory-optimized Rahul workflow.
+#
+# ansible_uptime_seconds, ansible_date_time, ansible_host,
+# ansible_lastboot, inventory_hostname, groups, and hostvars are runtime
+# Ansible facts/inventory values. They must not be hard-coded in this file.
+
+alive_serial: 25
+
+output_dir: "/tmp/{{ tower_job_id }}/report/"
+dest_filename: "job_template_id_{{ tower_job_id }}_report_connection{{ lookup('pipe', 'date +%Y%m%d') }}.csv"
+
+csv_headers: "AAP_job_id_execution,Hostname,IP,Operational_Model,Domain,System_Class_Name,OS,Port_connection,State,Environment,Task1_output,Credential_Name,Groups,Task2_output,Network Zones,0BC7,0BC7-DMZ,Type\n"
+start_time_execution: "{{ (ansible_date_time | default({})).date | default('N/A') }} {{ (ansible_date_time | default({})).time | default('N/A') }}"
+
+inventory_0bc7: []
+inventory_0bc7_dmz: []
+
+mail_vars:
+  host: "smtp.airbus.corp"
+  port: 25
+  from: "noreply@airbus.com"
+
+# Required job/inventory inputs. Supply these through the AAP survey,
+# inventory, credential, or extra vars; do not set potentially unsafe generic
+# defaults here:
+# host_list_check
+# database_view
+# op_system
+# op_model
+# op_domain
+# op_environment
+# network
+# email_to
+# tower_job_id
