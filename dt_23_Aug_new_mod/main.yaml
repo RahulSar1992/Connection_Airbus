@@ -1,0 +1,105 @@
+---
+- name: Orchestrate Database Pull and dynamic inventory
+  hosts: localhost
+  gather_facts: false
+  vars:
+    # Keep the number of live host records and remote checks bounded. Override
+    # this per job when the controller has more or less available capacity.
+    alive_serial: 25
+  vars_files: 
+    - vars/default.yml
+
+  tasks:
+    - name: Initialize workflow state
+      set_fact:
+        inventory_load_status: "FAILED"
+        main_status: "FAILED"
+        workflow_error: ""
+        selected_host_count: 0
+
+    - name: Load inventory and prepare reachability scan
+      block:
+        - name: Format host_list_check for query
+          set_fact:
+            host_query_maridb: "{{ host_query_maridb | default('') }}'{{ item | trim }}',"
+          loop: "{{ host_list_check | default('') | split('\n') }}"
+          loop_control:
+            label: "{{ item }}"
+
+        - name: Format host_list_query
+          set_fact:
+            host_list_query: "{{ host_query_maridb[:-1] }}"
+
+        - name: Pull servers from MariaDB based on survey inputs
+          include_tasks: "../../MariaDB/get_hosts_details.yml"
+          vars:
+            database_view: "{{ database_view }}"
+            op_system_final: "{{ (op_system | lower == 'linux') | ternary( 'cmdb_ci_linux_server' , 'cmdb_ci_win_server' ) }}"
+            op_model: "{{ op_model }}"
+            op_domain: "{{ op_domain }}"
+            op_environment: "{{ op_environment }}"
+
+        - name: Record the number of selected hosts
+          set_fact:
+            selected_host_count: "{{ query_result['query_result'][0] | default([]) | length }}"
+
+        - name: Build dynamic inventory from returned host records
+          add_host:
+            name: "{{ host_check['SERV_host_name'] }}"
+            # Classify each returned row from its actual CMDB OS value.
+            groups:
+              - dynamic_all
+              - "{{ 'dynamic_windows' if 'windows' in (host_check['SERV_os'] | default('') | lower) else ('dynamic_linux' if 'linux' in (host_check['SERV_os'] | default('') | lower) else 'dynamic_unclassified') }}"
+            # Keep only report fields in hostvars.
+            db_record:
+              SERV_host_name: "{{ host_check['SERV_host_name'] | default('') }}"
+              SERV_ip_address: "{{ host_check['SERV_ip_address'] | default('') }}"
+              SERV_os: "{{ host_check['SERV_os'] | default('') }}"
+              SERV_u_network_zone: "{{ host_check['SERV_u_network_zone'] | default('') }}"
+            network: "{{ network | default('N/A') }}"
+            op_model: "{{ op_model }}"
+            op_domain: "{{ op_domain }}"
+            op_environment: "{{ op_environment | default('N/A') }}"
+          loop: "{{ query_result['query_result'][0] | default([]) }}"
+          loop_control:
+            loop_var: host_check
+            label: "{{ host_check['SERV_host_name'] }}"
+
+        - name: Mark inventory load successful
+          set_fact:
+            inventory_load_status: "SUCCESSFUL"
+            main_status: "SUCCESSFUL"
+
+        - name: Report selected inventory groups
+          debug:
+            msg:
+              - "Selected hosts: {{ selected_host_count }}"
+              - "Linux scan hosts: {{ groups['dynamic_linux'] | default([]) | length }}"
+              - "Windows scan hosts: {{ groups['dynamic_windows'] | default([]) | length }}"
+              - "Unclassified hosts: {{ groups['dynamic_unclassified'] | default([]) | length }}"
+
+        - name: Release the full database result after inventory creation
+          set_fact:
+            query_result: {}
+
+      rescue:
+        - name: Capture inventory or query failure and continue to reporting
+          set_fact:
+            inventory_load_status: "FAILED"
+            main_status: "FAILED"
+            workflow_error: "{{ ansible_failed_result.msg | default('Inventory loading or host selection failed') }}"
+
+        - name: Log inventory or query failure
+          debug:
+            msg: "SYNTBOT_OUTPUT: FAILED: {{ workflow_error }}"
+
+- name: Execute Linux Alive Checks
+  import_playbook: play_alive_linux.yml
+  when: "groups['dynamic_linux'] is defined"
+
+- name: Execute Windows Alive Checks
+  import_playbook: play_alive_windows.yml
+  when: "groups['dynamic_windows'] is defined"
+
+- name: Consolidate Results and Report
+  import_playbook: consolidate.yml
