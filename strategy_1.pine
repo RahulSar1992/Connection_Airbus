@@ -1,0 +1,98 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/ // © 15m 2nd & 3rd Candle Breakout — Pure Direction Indicator (Zero-Input)
+//@version=5 indicator( title = "15m 2nd & 3rd Candle Direction", shorttitle = "2nd-3rd Dir", overlay = true, max_lines_count = 500, max_boxes_count = 500, max_labels_count = 500 )
+// ============================================================================ // 1. FIXED VISUAL PALETTE (NO USER INPUTS REQUIRED) // ============================================================================ color COL_UP = color.new(#26a69a, 0) color COL_DOWN = color.new(#ef5350, 0) color COL_BOX_BG = color.new(#2962ff, 88) color COL_BOX_BD = color.new(#2962ff, 60)
+// ============================================================================ // 2. DAILY STATE & CANDLE TRACKING // ============================================================================ // Automatically detect the start of each new trading day (e.g., 9:15 AM on Nifty) bool isNewDay = timeframe.change("D")
+// Candle counter for the current session: // 1 = 1st candle (9:15 - 9:30) -> Ignored completely // 2 = 2nd candle (9:30 - 9:45) -> Part 1 of trigger range // 3 = 3rd candle (9:45 - 10:00) -> Part 2 of trigger range // 4+ = Watch for running-candle breakout to mark direction var int barCount = 0 var int c2BarIndex = na var float c2High = na var float c2Low = na var float rangeHigh = na var float rangeLow = na
+// Direction state for the current day (0 = Waiting, 1 = UP / Long, -1 = DOWN / Short) var int direction = 0 var float triggerPx = na
+// Drawing handles for the current session (previous sessions remain on chart) var box curRangeBox = na var line curHighLine = na var line curLowLine = na
+// Reset all daily state variables at the open of a new trading day if isNewDay barCount := 1 c2BarIndex := na c2High := na c2Low := na rangeHigh := na rangeLow := na direction := 0 triggerPx := na curRangeBox := na curHighLine := na curLowLine := na else barCount += 1
+// ============================================================================ // 3. STEP 1: MARK THE COMBINED 2ND & 3RD CANDLE RANGE // ============================================================================ // 1st candle (barCount == 1) is intentionally ignored.
+// Capture the 2nd candle's High and Low if barCount == 2 c2BarIndex := bar_index c2High := high c2Low := low rangeHigh := high rangeLow := low
+// Combine the 2nd and 3rd candles to lock in the High and Low trigger levels if barCount == 3 rangeHigh := math.max(c2High, high) rangeLow := math.min(c2Low, low)
+// Highlight the 2nd & 3rd candle range with a subtle box
+if na(curRangeBox) and not na(c2BarIndex)
+    curRangeBox := box.new(
+         left         = c2BarIndex,
+         top          = rangeHigh,
+         right        = bar_index,
+         bottom       = rangeLow,
+         border_color = COL_BOX_BD,
+         border_style = line.style_dotted,
+         bgcolor      = COL_BOX_BG
+     )
+else if not na(curRangeBox)
+    box.set_top(curRangeBox, rangeHigh)
+    box.set_bottom(curRangeBox, rangeLow)
+    box.set_right(curRangeBox, bar_index)
+
+// Draw the two horizontal lines across the combined 2nd & 3rd candles
+if na(curHighLine) and not na(c2BarIndex)
+    curHighLine := line.new(c2BarIndex, rangeHigh, bar_index, rangeHigh, color=COL_UP,   width=2, style=line.style_solid)
+    curLowLine  := line.new(c2BarIndex, rangeLow,  bar_index, rangeLow,  color=COL_DOWN, width=2, style=line.style_solid)
+else if not na(curHighLine)
+    line.set_y1(curHighLine, rangeHigh)
+    line.set_y2(curHighLine, rangeHigh)
+    line.set_x2(curHighLine, bar_index)
+    line.set_y1(curLowLine, rangeLow)
+    line.set_y2(curLowLine, rangeLow)
+    line.set_x2(curLowLine, bar_index)
+
+// Extend both horizontal lines forward for the rest of the trading session if barCount >= 4 and not na(curHighLine) and not na(curLowLine) line.set_x2(curHighLine, bar_index) line.set_x2(curLowLine, bar_index)
+// ============================================================================ // 4. STEP 2: RUNNING-CANDLE DIRECTION TRIGGER (4TH CANDLE ONWARDS) // ============================================================================ // Check intrabar high/low so direction marks immediately on the running candle bool canTrigger = barCount >= 4 and direction == 0 and not na(rangeHigh) and not na(rangeLow) bool brokeHigh = canTrigger and high > rangeHigh bool brokeLow = canTrigger and low < rangeLow
+// Alert flags bool upSignal = false bool downSignal = false
+// If a single historical candle breaks both sides, pick the level closer to its open if brokeHigh and brokeLow if math.abs(open - rangeHigh) <= math.abs(open - rangeLow) brokeLow := false else brokeHigh := false
+// --- Mark UP (Bullish / Long) Direction --- if brokeHigh direction := 1 triggerPx := open > rangeHigh ? open : rangeHigh upSignal := true
+label.new(
+     x         = bar_index,
+     y         = high,
+     text      = "▲ UP (LONG)\n" + str.tostring(triggerPx, format.mintick),
+     style     = label.style_label_down,
+     color     = COL_UP,
+     textcolor = color.white,
+     size      = size.small
+ )
+
+// --- Mark DOWN (Bearish / Short) Direction --- if brokeLow direction := -1 triggerPx := open < rangeLow ? open : rangeLow downSignal := true
+label.new(
+     x         = bar_index,
+     y         = low,
+     text      = "▼ DOWN (SHORT)\n" + str.tostring(triggerPx, format.mintick),
+     style     = label.style_label_up,
+     color     = COL_DOWN,
+     textcolor = color.white,
+     size      = size.small
+ )
+
+// ============================================================================ // 5. REAL-TIME ALERTS // ============================================================================ if upSignal alert("UP (LONG) direction triggered on " + syminfo.ticker + " @ " + str.tostring(triggerPx, format.mintick), alert.freq_once_per_bar)
+if downSignal alert("DOWN (SHORT) direction triggered on " + syminfo.ticker + " @ " + str.tostring(triggerPx, format.mintick), alert.freq_once_per_bar)
+alertcondition(upSignal, title="UP (Long) Direction Triggered", message="2nd-3rd Candle HIGH broken on {{ticker}} — Market Direction: UP (LONG).") alertcondition(downSignal, title="DOWN (Short) Direction Triggered", message="2nd-3rd Candle LOW broken on {{ticker}} — Market Direction: DOWN (SHORT).")
+// ============================================================================ // 6. COMPACT LIVE DIRECTION DASHBOARD // ============================================================================ var table dash = table.new(position.top_right, 2, 5, bgcolor=color.new(#131722, 15), border_color=color.new(#363a45, 0), border_width=1)
+if barstate.islast string dirText = "Waiting (" + str.tostring(barCount) + "/3)" color dirCol = color.gray
+if barCount >= 4 and direction == 0
+    dirText := "Watching Breakout"
+    dirCol  := color.new(#2962ff, 0)
+else if direction == 1
+    dirText := "▲ UP (LONG)"
+    dirCol  := COL_UP
+else if direction == -1
+    dirText := "▼ DOWN (SHORT)"
+    dirCol  := COL_DOWN
+
+string tfText = timeframe.period == "15" ? "15m ✓" : timeframe.period + " (Use 15m)"
+color  tfCol  = timeframe.period == "15" ? COL_UP : color.new(#ff9800, 0)
+
+table.cell(dash, 0, 0, "2nd-3rd Candle Dir", text_color=color.white,  bgcolor=color.new(#1e222d, 0), text_size=size.small)
+table.cell(dash, 1, 0, tfText,               text_color=tfCol,        bgcolor=color.new(#1e222d, 0), text_size=size.small)
+
+table.cell(dash, 0, 1, "Direction",          text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+table.cell(dash, 1, 1, dirText,              text_color=color.white,  bgcolor=dirCol, text_size=size.small)
+
+table.cell(dash, 0, 2, "Range High (C2-C3)", text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+table.cell(dash, 1, 2, not na(rangeHigh) ? str.tostring(rangeHigh, format.mintick) : "—", text_color=COL_UP,   text_size=size.small)
+
+table.cell(dash, 0, 3, "Range Low (C2-C3)",  text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+table.cell(dash, 1, 3, not na(rangeLow)  ? str.tostring(rangeLow,  format.mintick) : "—", text_color=COL_DOWN, text_size=size.small)
+
+table.cell(dash, 0, 4, "Trigger Price",      text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+table.cell(dash, 1, 4, not na(triggerPx) ? str.tostring(triggerPx, format.mintick) : "—", text_color=color.white, text_size=size.small)
+
