@@ -1,0 +1,656 @@
+//@version=5
+strategy("XAUUSD Institutional Sniper [Clean Architecture]", shorttitle="XAU Sniper", overlay=true, 
+     initial_capital=100000, currency=currency.USD, process_orders_on_close=true, 
+     calc_on_every_tick=false, margin_long=1, margin_short=1, 
+     commission_type=strategy.commission.cash_per_order, commission_value=3.5,
+     max_boxes_count=50, max_lines_count=100, max_labels_count=100)
+
+// ============================================================================
+// 1. INPUTS & INSTITUTIONAL CONTROLS
+// ============================================================================
+grp_strat = "1. Strategy & Entry Mode"
+i_entryMode   = input.string("Spec Default (Sweep OR HTF)", "Entry Strictness", options=["Spec Default (Sweep OR HTF)", "Institutional (Sweep Mandatory)", "A+ Sniper Only"], group=grp_strat)
+i_eqOverlap   = input.bool(true, "Use ±10% Equilibrium Overlap (False = Strict 50%)", group=grp_strat)
+i_rolloverFlt = input.bool(true, "Block Daily Rollover Spread Window (16:55-18:10 NY)", group=grp_strat)
+i_riskPct     = input.float(1.0, "Risk Per Trade (%)", minval=0.1, maxval=5.0, step=0.1, group=grp_strat)
+i_maxTp2RR    = input.float(8.0, "Max TP2 Liquidity Stretch (R:R Cap)", minval=3.0, maxval=15.0, step=0.5, group=grp_strat)
+
+grp_struct = "2. Liquidity & PD Arrays"
+i_autoPiv     = input.bool(true, "Auto Pivot Lookback (6 on M5, 5 on M15)", group=grp_struct)
+i_manualPiv   = input.int(6, "Manual Pivot Lookback", minval=2, maxval=20, group=grp_struct)
+i_zoneMaxAge  = input.int(300, "Auto-Expire Untouched Zones After (Bars)", minval=50, maxval=480, group=grp_struct)
+
+grp_vis = "3. Clean Visuals"
+i_showSess    = input.bool(true, "Show Faint NY Session Breaks (18:00, 02:00, 08:00)", group=grp_vis)
+i_showLevels  = input.bool(true, "Show Current PDH/PDL, Asia H/L & H1 EQ", group=grp_vis)
+i_showHUD     = input.bool(true, "Show Minimal Top-Right Status HUD", group=grp_vis)
+
+// Colors (Muted Institutional Palette — High Transparency for Clean Chart)
+c_bullBg      = color.new(#089981, 90)
+c_bullBrd     = color.new(#089981, 45)
+c_bullInvBg   = color.new(#2962ff, 91)
+c_bullInvBrd  = color.new(#2962ff, 50)
+
+c_bearBg      = color.new(#f23645, 90)
+c_bearBrd     = color.new(#f23645, 45)
+c_bearInvBg   = color.new(#ff9800, 91)
+c_bearInvBrd  = color.new(#ff9800, 50)
+
+// ============================================================================
+// 2. DATA STRUCTURES (UDTs)
+// ============================================================================
+type LiqPool
+    float price
+    int   breachBar
+    float breachExt
+
+type Zone
+    box    bx
+    float  top
+    float  btm
+    int    dir        // 1 = Bullish, -1 = Bearish
+    string kind       // "FVG+", "FVG-", "OB+", "OB-", "CONF OB+", "CONF OB-", "iFVG+", "iFVG-", "BREAKER+", "BREAKER-"
+    bool   isOB
+    bool   confirmed
+    bool   inverted
+    bool   used
+    int    createdBar
+
+// ============================================================================
+// 3. NON-REPAINTING HTF (H1 [1]) & KEY SESSION LEVELS
+// ============================================================================
+[h1Close, h1Ema, h1HH, h1LL] = request.security(
+     syminfo.tickerid, "60", 
+     [close[1], ta.ema(close, 50)[1], ta.highest(high, 36)[1], ta.lowest(low, 36)[1]], 
+     lookahead=barmerge.lookahead_on)
+
+[pdh, pdl] = request.security(
+     syminfo.tickerid, "D", 
+     [high[1], low[1]], 
+     lookahead=barmerge.lookahead_on)
+
+h1Bull      = h1Close > h1Ema
+h1Bear      = h1Close < h1Ema
+h1Range     = math.max(h1HH - h1LL, syminfo.mintick)
+h1Eq        = (h1HH + h1LL) * 0.5
+eqBuffer    = i_eqOverlap ? (h1Range * 0.10) : 0.0
+inDiscount  = close <= (h1Eq + eqBuffer)
+inPremium   = close >= (h1Eq - eqBuffer)
+
+// Time & Sessions (Anchored to America/New_York)
+tz          = "America/New_York"
+inAsiaSess  = not na(time(timeframe.period, "1800-0000:1234567", tz))
+inLonSess   = not na(time(timeframe.period, "0200-0800:1234567", tz))
+inNySess    = not na(time(timeframe.period, "0800-1700:1234567", tz))
+inRollover  = not na(time(timeframe.period, "1655-1810:1234567", tz))
+inWeekend   = dayofweek(time, tz) == dayofweek.saturday or (dayofweek(time, tz) == dayofweek.sunday and hour(time, tz) < 18) or (dayofweek(time, tz) == dayofweek.friday and hour(time, tz) >= 17)
+
+isAsiaOpen  = inAsiaSess and not inAsiaSess[1]
+isLonOpen   = inLonSess  and not inLonSess[1]
+isNyOpen    = inNySess   and not inNySess[1]
+
+// Asian Session Range Tracking (18:00 - 00:00 NY)
+var float devAsiaH   = na
+var float devAsiaL   = na
+var float asiaHigh   = na
+var float asiaLow    = na
+var bool  asiaValid  = false
+var int   dayStartBi = bar_index
+
+// Sweep States for Major Key Levels (0 = Untouched, 1 = 1-Bar Breached, 2 = Swept/Retired)
+var int   pdhState      = 0
+var float pdhBreachHigh = na
+var int   pdlState      = 0
+var float pdlBreachLow  = na
+var int   asiaHState    = 0
+var float asiaHBreach   = na
+var int   asiaLState    = 0
+var float asiaLBreach   = na
+
+if isAsiaOpen
+    devAsiaH   := high
+    devAsiaL   := low
+    asiaValid  := false
+    dayStartBi := bar_index
+else if inAsiaSess
+    devAsiaH   := math.max(nz(devAsiaH, high), high)
+    devAsiaL   := math.min(nz(devAsiaL, low), low)
+else if not inAsiaSess and inAsiaSess[1]
+    // Lock Completed Asian Range at 00:00 NY
+    asiaHigh   := devAsiaH
+    asiaLow    := devAsiaL
+    asiaValid  := true
+    asiaHState := 0
+    asiaLState := 0
+
+// Reset PDH/PDL sweep states when Daily PDH/PDL updates
+if ta.change(pdh) != 0 or ta.change(pdl) != 0
+    pdhState := 0
+    pdlState := 0
+
+// Clean Vertical Session Lines (Capped Queue of 9 Lines to Prevent Clutter)
+var array<line> sessLines = array.new_line()
+if i_showSess and (isAsiaOpen or isLonOpen or isNyOpen)
+    sCol = isAsiaOpen ? color.new(#787b86, 82) : isLonOpen ? color.new(#2962ff, 84) : color.new(#ff9800, 84)
+    ln = line.new(bar_index, low, bar_index, high + syminfo.mintick * 10, extend=extend.both, color=sCol, style=line.style_dotted, width=1)
+    array.push(sessLines, ln)
+    if array.size(sessLines) > 9
+        line.delete(array.shift(sessLines))
+
+// ============================================================================
+// 4. LIQUIDITY SWEEPS (PIVOT BSL/SSL + ASIA H/L + PDH/PDL)
+// ============================================================================
+tfMins  = timeframe.in_seconds() / 60
+pivLen  = i_autoPiv ? (tfMins <= 5 ? 6 : 5) : i_manualPiv
+
+ph = ta.pivothigh(high, pivLen, pivLen)
+pl = ta.pivotlow(low, pivLen, pivLen)
+
+var array<LiqPool> bslPools = array.new<LiqPool>()
+var array<LiqPool> sslPools = array.new<LiqPool>()
+
+if not na(ph)
+    array.push(bslPools, LiqPool.new(ph, na, na))
+    if array.size(bslPools) > 15
+        array.shift(bslPools)
+
+if not na(pl)
+    array.push(sslPools, LiqPool.new(pl, na, na))
+    if array.size(sslPools) > 15
+        array.shift(sslPools)
+
+var int   sslSweepBar  = na
+var float sslSweepWick = na
+var int   bslSweepBar  = na
+var float bslSweepWick = na
+
+bool trigSSL = false
+float curSslWick = na
+bool trigBSL = false
+float curBslWick = na
+
+// --- Check Internal SSL Pivot Pools ---
+if array.size(sslPools) > 0
+    for i = array.size(sslPools) - 1 to 0
+        p = array.get(sslPools, i)
+        if na(p.breachBar)
+            if low < p.price
+                if close > p.price
+                    trigSSL := true
+                    curSslWick := na(curSslWick) ? low : math.min(curSslWick, low)
+                    array.remove(sslPools, i)
+                else
+                    p.breachBar := bar_index
+                    p.breachExt := low
+        else if p.breachBar == bar_index - 1
+            if close > p.price
+                w = math.min(low, p.breachExt)
+                trigSSL := true
+                curSslWick := na(curSslWick) ? w : math.min(curSslWick, w)
+            array.remove(sslPools, i)
+
+// --- Check Asia Low & PDL ---
+if asiaValid and not na(asiaLow)
+    if asiaLState == 0 and low < asiaLow
+        if close > asiaLow
+            trigSSL := true
+            curSslWick := na(curSslWick) ? low : math.min(curSslWick, low)
+            asiaLState := 2
+        else
+            asiaLState := 1
+            asiaLBreach := low
+    else if asiaLState == 1
+        if close > asiaLow
+            w = math.min(low, asiaLBreach)
+            trigSSL := true
+            curSslWick := na(curSslWick) ? w : math.min(curSslWick, w)
+        asiaLState := 2
+
+if not na(pdl)
+    if pdlState == 0 and low < pdl
+        if close > pdl
+            trigSSL := true
+            curSslWick := na(curSslWick) ? low : math.min(curSslWick, low)
+            pdlState := 2
+        else
+            pdlState := 1
+            pdlBreachLow := low
+    else if pdlState == 1
+        if close > pdl
+            w = math.min(low, pdlBreachLow)
+            trigSSL := true
+            curSslWick := na(curSslWick) ? w : math.min(curSslWick, w)
+        pdlState := 2
+
+// --- Check Internal BSL Pivot Pools ---
+if array.size(bslPools) > 0
+    for i = array.size(bslPools) - 1 to 0
+        p = array.get(bslPools, i)
+        if na(p.breachBar)
+            if high > p.price
+                if close < p.price
+                    trigBSL := true
+                    curBslWick := na(curBslWick) ? high : math.max(curBslWick, high)
+                    array.remove(bslPools, i)
+                else
+                    p.breachBar := bar_index
+                    p.breachExt := high
+        else if p.breachBar == bar_index - 1
+            if close < p.price
+                w = math.max(high, p.breachExt)
+                trigBSL := true
+                curBslWick := na(curBslWick) ? w : math.max(curBslWick, w)
+            array.remove(bslPools, i)
+
+// --- Check Asia High & PDH ---
+if asiaValid and not na(asiaHigh)
+    if asiaHState == 0 and high > asiaHigh
+        if close < asiaHigh
+            trigBSL := true
+            curBslWick := na(curBslWick) ? high : math.max(curBslWick, high)
+            asiaHState := 2
+        else
+            asiaHState := 1
+            asiaHBreach := high
+    else if asiaHState == 1
+        if close < asiaHigh
+            w = math.max(high, asiaHBreach)
+            trigBSL := true
+            curBslWick := na(curBslWick) ? w : math.max(curBslWick, w)
+        asiaHState := 2
+
+if not na(pdh)
+    if pdhState == 0 and high > pdh
+        if close < pdh
+            trigBSL := true
+            curBslWick := na(curBslWick) ? high : math.max(curBslWick, high)
+            pdhState := 2
+        else
+            pdhState := 1
+            pdhBreachHigh := high
+    else if pdhState == 1
+        if close < pdh
+            w = math.max(high, pdhBreachHigh)
+            trigBSL := true
+            curBslWick := na(curBslWick) ? w : math.max(curBslWick, w)
+        pdhState := 2
+
+// Update 24-Bar Active Sweep Memory (Invalidate Early if Price Closes Beyond Sweep Wick)
+if trigSSL
+    sslSweepBar  := bar_index
+    sslSweepWick := curSslWick
+else if not na(sslSweepBar) and close < sslSweepWick
+    sslSweepBar  := na
+    sslSweepWick := na
+
+if trigBSL
+    bslSweepBar  := bar_index
+    bslSweepWick := curBslWick
+else if not na(bslSweepBar) and close > bslSweepWick
+    bslSweepBar  := na
+    bslSweepWick := na
+
+sslSweepActive = not na(sslSweepBar) and (bar_index - sslSweepBar <= 24)
+bslSweepActive = not na(bslSweepBar) and (bar_index - bslSweepBar <= 24)
+
+// ============================================================================
+// 5. PD ARRAYS & POLARITY INVERSION (MAX 5 ACTIVE, MAX 3 BROKEN)
+// ============================================================================
+atr14 = ta.atr(14)
+
+var array<Zone> activeZones = array.new<Zone>()
+var array<Zone> brokenZones = array.new<Zone>()
+
+// Helper to enforce caps cleanly
+f_trimZones(array<Zone> arr, int maxCount) =>
+    while array.size(arr) > maxCount
+        old = array.shift(arr)
+        box.delete(old.bx)
+
+// 5A. Update Existing Broken/Inverted Zones (Invalidate if Closed Back Through or Expired)
+if array.size(brokenZones) > 0
+    for i = array.size(brokenZones) - 1 to 0
+        z = array.get(brokenZones, i)
+        expired = (bar_index - z.createdBar) > i_zoneMaxAge
+        brokenAgain = (z.dir == 1 and close < z.btm) or (z.dir == -1 and close > z.top)
+        if expired or brokenAgain
+            box.delete(z.bx)
+            array.remove(brokenZones, i)
+        else
+            box.set_right(z.bx, bar_index + 3)
+
+// 5B. Update Active Zones: Live OB Sweep Upgrade OR Polarity Inversion into iFVG / BREAKER
+if array.size(activeZones) > 0
+    for i = array.size(activeZones) - 1 to 0
+        z = array.get(activeZones, i)
+        expired = (bar_index - z.createdBar) > i_zoneMaxAge
+        if expired
+            box.delete(z.bx)
+            array.remove(activeZones, i)
+        else if z.dir == 1 and close < z.btm
+            // Bullish FVG/OB Broken -> Invert to Bearish iFVG- or BREAKER-
+            array.remove(activeZones, i)
+            z.dir       := -1
+            z.inverted  := true
+            z.used      := false
+            z.confirmed := false
+            z.kind      := z.isOB ? "BREAKER-" : "iFVG-"
+            z.createdBar := bar_index
+            box.set_bgcolor(z.bx, c_bearInvBg)
+            box.set_border_color(z.bx, c_bearInvBrd)
+            box.set_border_style(z.bx, line.style_dashed)
+            box.set_text(z.bx, z.kind)
+            box.set_text_color(z.bx, c_bearInvBrd)
+            box.set_right(z.bx, bar_index + 3)
+            array.push(brokenZones, z)
+            f_trimZones(brokenZones, 3)
+        else if z.dir == -1 and close > z.top
+            // Bearish FVG/OB Broken -> Invert to Bullish iFVG+ or BREAKER+
+            array.remove(activeZones, i)
+            z.dir       := 1
+            z.inverted  := true
+            z.used      := false
+            z.confirmed := false
+            z.kind      := z.isOB ? "BREAKER+" : "iFVG+"
+            z.createdBar := bar_index
+            box.set_bgcolor(z.bx, c_bullInvBg)
+            box.set_border_color(z.bx, c_bullInvBrd)
+            box.set_border_style(z.bx, line.style_dashed)
+            box.set_text(z.bx, z.kind)
+            box.set_text_color(z.bx, c_bullInvBrd)
+            box.set_right(z.bx, bar_index + 3)
+            array.push(brokenZones, z)
+            f_trimZones(brokenZones, 3)
+        else
+            // Check Live Sweep Upgrade Inside Unconfirmed OB
+            if z.isOB and not z.confirmed
+                if z.dir == 1 and trigSSL and low <= z.top and high >= z.btm
+                    z.confirmed := true
+                    z.kind      := "CONF OB+"
+                    box.set_text(z.bx, z.kind)
+                else if z.dir == -1 and trigBSL and high >= z.btm and low <= z.top
+                    z.confirmed := true
+                    z.kind      := "CONF OB-"
+                    box.set_text(z.bx, z.kind)
+            box.set_right(z.bx, bar_index + 3)
+
+// 5C. Detect New 3-Candle FVG & Originating Order Block (Displacement on Middle Bar [1])
+dispBody1  = math.abs(close[1] - open[1])
+dispRange1 = high[1] - low[1]
+validDisp1 = dispBody1 > (atr14[1] * 1.25) and dispRange1 <= (atr14[1] * 3.5)
+
+bullFVG = validDisp1 and close[1] > open[1] and low > high[2]
+bearFVG = validDisp1 and close[1] < open[1] and high < low[2]
+
+if bullFVG
+    // Find Last Opposing/Neutral Candle Before Displacement [2..5] for OB
+    int obIdx = 2
+    for k = 2 to 5
+        if close[k] <= open[k]
+            obIdx := k
+            break
+    obSwept = not na(sslSweepBar) and (bar_index - sslSweepBar <= obIdx + 1)
+    obKind  = obSwept ? "CONF OB+" : "OB+"
+    bxOb = box.new(bar_index - obIdx, high[obIdx], bar_index + 3, low[obIdx], border_color=c_bullBrd, border_width=1, bgcolor=c_bullBg, text=obKind, text_size=size.tiny, text_color=c_bullBrd, text_halign=text.align_right)
+    array.push(activeZones, Zone.new(bxOb, high[obIdx], low[obIdx], 1, obKind, true, obSwept, false, false, bar_index))
+
+    bxFvg = box.new(bar_index - 2, low, bar_index + 3, high[2], border_color=c_bullBrd, border_width=1, bgcolor=c_bullBg, text="FVG+", text_size=size.tiny, text_color=c_bullBrd, text_halign=text.align_right)
+    array.push(activeZones, Zone.new(bxFvg, low, high[2], 1, "FVG+", false, false, false, false, bar_index))
+    f_trimZones(activeZones, 5)
+
+if bearFVG
+    int obIdx = 2
+    for k = 2 to 5
+        if close[k] >= open[k]
+            obIdx := k
+            break
+    obSwept = not na(bslSweepBar) and (bar_index - bslSweepBar <= obIdx + 1)
+    obKind  = obSwept ? "CONF OB-" : "OB-"
+    bxOb = box.new(bar_index - obIdx, high[obIdx], bar_index + 3, low[obIdx], border_color=c_bearBrd, border_width=1, bgcolor=c_bearBg, text=obKind, text_size=size.tiny, text_color=c_bearBrd, text_halign=text.align_right)
+    array.push(activeZones, Zone.new(bxOb, high[obIdx], low[obIdx], -1, obKind, true, obSwept, false, false, bar_index))
+
+    bxFvg = box.new(bar_index - 2, low[2], bar_index + 3, high, border_color=c_bearBrd, border_width=1, bgcolor=c_bearBg, text="FVG-", text_size=size.tiny, text_color=c_bearBrd, text_halign=text.align_right)
+    array.push(activeZones, Zone.new(bxFvg, low[2], high, -1, "FVG-", false, false, false, false, bar_index))
+    f_trimZones(activeZones, 5)
+
+// ============================================================================
+// 6. RISK GUARDRAILS, SNIPER ENTRY ENGINE & EXITS
+// ============================================================================
+var int   lastSignalBar  = na
+var int   lastShockBar   = na
+var int   consecLosses   = 0
+var bool  dailyLocked    = false
+var float netProfAtEntry = 0.0
+
+// Reset Daily Loss Lock at New Trading Day (18:00 NY)
+if isAsiaOpen
+    dailyLocked  := false
+    consecLosses := 0
+
+// News / Shock Spike Filter (> 3.5x ATR)
+if (high - low) > (atr14 * 3.5)
+    lastShockBar := bar_index
+
+// Track Full Position Cycle Outcome for 2-Consecutive-Loss Lock
+if strategy.position_size == 0 and strategy.position_size[1] != 0
+    cyclePnL = strategy.netprofit - netProfAtEntry
+    if cyclePnL < 0
+        consecLosses += 1
+        if consecLosses >= 2
+            dailyLocked := true
+    else if cyclePnL > 0
+        consecLosses := 0
+
+cooldownOk = na(lastSignalBar) or (bar_index - lastSignalBar >= 8)
+shockOk    = na(lastShockBar)  or (bar_index - lastShockBar > 6)
+sessionOk  = not inWeekend and (not i_rolloverFlt or not inRollover)
+canTrade   = strategy.position_size == 0 and cooldownOk and shockOk and not dailyLocked and sessionOk
+
+// Helper: Scan Active & Broken Zones for Unused Eligible Tap (Prioritizes Confirmed OB)
+f_findTappedZone(int targetDir) =>
+    Zone best = na
+    // 1. Check Active Zones (CONF OB or FVG only — unconfirmed OB excluded per Rule 4)
+    if array.size(activeZones) > 0
+        for i = 0 to array.size(activeZones) - 1
+            z = array.get(activeZones, i)
+            eligible = z.dir == targetDir and not z.used and z.createdBar < bar_index and (not z.isOB or z.confirmed)
+            tapped   = targetDir == 1 ? (low <= z.top and close >= z.btm) : (high >= z.btm and close <= z.top)
+            if eligible and tapped
+                if na(best) or (z.confirmed and not best.confirmed)
+                    best := z
+    // 2. Check Broken/Inverted Zones (iFVG or BREAKER)
+    if array.size(brokenZones) > 0
+        for i = 0 to array.size(brokenZones) - 1
+            z = array.get(brokenZones, i)
+            eligible = z.dir == targetDir and not z.used and z.createdBar < bar_index
+            tapped   = targetDir == 1 ? (low <= z.top and close >= z.btm) : (high >= z.btm and close <= z.top)
+            if eligible and tapped and na(best)
+                best := z
+    best
+
+// Helper: Nearest Opposing Unmitigated Liquidity Pool >= 3.0 R:R (Default 3.0 R:R)
+f_calcTP2(int dir, float entryP, float slDist) =>
+    minTarget = dir == 1 ? entryP + slDist * 3.0 : entryP - slDist * 3.0
+    maxTarget = dir == 1 ? entryP + slDist * i_maxTp2RR : entryP - slDist * i_maxTp2RR
+    float bestPool = na
+
+    if dir == 1
+        if not na(pdh) and pdhState == 0 and pdh >= minTarget and pdh <= maxTarget
+            bestPool := pdh
+        if asiaValid and not na(asiaHigh) and asiaHState == 0 and asiaHigh >= minTarget and asiaHigh <= maxTarget
+            bestPool := na(bestPool) ? asiaHigh : math.min(bestPool, asiaHigh)
+        if array.size(bslPools) > 0
+            for i = 0 to array.size(bslPools) - 1
+                p = array.get(bslPools, i)
+                if na(p.breachBar) and p.price >= minTarget and p.price <= maxTarget
+                    bestPool := na(bestPool) ? p.price : math.min(bestPool, p.price)
+    else
+        if not na(pdl) and pdlState == 0 and pdl <= minTarget and pdl >= maxTarget
+            bestPool := pdl
+        if asiaValid and not na(asiaLow) and asiaLState == 0 and asiaLow <= minTarget and asiaLow >= maxTarget
+            bestPool := na(bestPool) ? asiaLow : math.max(bestPool, asiaLow)
+        if array.size(sslPools) > 0
+            for i = 0 to array.size(sslPools) - 1
+                p = array.get(sslPools, i)
+                if na(p.breachBar) and p.price <= minTarget and p.price >= maxTarget
+                    bestPool := na(bestPool) ? p.price : math.max(bestPool, p.price)
+
+    na(bestPool) ? minTarget : bestPool
+
+// Active Trade State Variables
+var float tradeEntry  = na
+var float tradeSL     = na
+var float activeSL    = na
+var float tradeTP1    = na
+var float tradeTP2    = na
+var bool  tp1Hit      = false
+var string lastGrade  = "NONE"
+
+// Single Clean Set of Active Trade Lines (Zero Historical Clutter)
+var line lnEntry = na
+var line lnSL    = na
+var line lnTP1   = na
+var line lnTP2   = na
+
+if canTrade
+    // --- BULLISH ENTRY CHECK ---
+    bullBack = i_entryMode == "Spec Default (Sweep OR HTF)" ? (sslSweepActive or (h1Bull and inDiscount)) :
+               i_entryMode == "Institutional (Sweep Mandatory)" ? sslSweepActive :
+               (sslSweepActive and h1Bull and inDiscount)
+
+    if close > open and bullBack
+        Zone bz = f_findTappedZone(1)
+        isAPlus = not na(bz) and bz.confirmed and sslSweepActive and h1Bull and inDiscount
+        modePass = not na(bz) and (i_entryMode != "A+ Sniper Only" or isAPlus)
+
+        if modePass
+            bz.used        := true
+            lastSignalBar  := bar_index
+            lastGrade      := isAPlus ? "A+ SNIPER" : "STANDARD"
+            refEdge         = (sslSweepActive and sslSweepWick < close) ? math.min(bz.btm, sslSweepWick) : bz.btm
+            rawSL           = refEdge - (0.25 * atr14)
+            minSL           = close - (1.20 * atr14)
+            tradeEntry     := close
+            tradeSL        := math.min(rawSL, minSL)
+            activeSL       := tradeSL
+            slDist          = tradeEntry - tradeSL
+            tradeTP1       := tradeEntry + (slDist * 1.8)
+            tradeTP2       := f_calcTP2(1, tradeEntry, slDist)
+            tp1Hit         := false
+
+            acctBal         = math.max(strategy.initial_capital + strategy.netprofit, 1000.0)
+            pv              = syminfo.pointvalue > 0 ? syminfo.pointvalue : 1.0
+            posQty          = math.max(math.round((acctBal * (i_riskPct * 0.01)) / (slDist * pv), 2), 0.01)
+            netProfAtEntry := strategy.netprofit
+
+            strategy.entry("Long", strategy.long, qty=posQty, comment=lastGrade)
+
+            label.new(bar_index, low - atr14 * 0.35, isAPlus ? "▲ A+" : "▲", style=label.style_none, textcolor=#089981, size=size.small)
+            line.delete(lnEntry), line.delete(lnSL), line.delete(lnTP1), line.delete(lnTP2)
+            lnEntry := line.new(bar_index, tradeEntry, bar_index + 12, tradeEntry, color=color.new(color.white, 30), width=1)
+            lnSL    := line.new(bar_index, activeSL,   bar_index + 12, activeSL,   color=color.new(#f23645, 20), width=1, style=line.style_dashed)
+            lnTP1   := line.new(bar_index, tradeTP1,   bar_index + 12, tradeTP1,   color=color.new(#089981, 35), width=1, style=line.style_dotted)
+            lnTP2   := line.new(bar_index, tradeTP2,   bar_index + 12, tradeTP2,   color=color.new(#089981, 10), width=1)
+
+    // --- BEARISH ENTRY CHECK ---
+    bearBack = i_entryMode == "Spec Default (Sweep OR HTF)" ? (bslSweepActive or (h1Bear and inPremium)) :
+               i_entryMode == "Institutional (Sweep Mandatory)" ? bslSweepActive :
+               (bslSweepActive and h1Bear and inPremium)
+
+    if strategy.position_size == 0 and lastSignalBar != bar_index and close < open and bearBack
+        Zone sz = f_findTappedZone(-1)
+        isAPlus = not na(sz) and sz.confirmed and bslSweepActive and h1Bear and inPremium
+        modePass = not na(sz) and (i_entryMode != "A+ Sniper Only" or isAPlus)
+
+        if modePass
+            sz.used        := true
+            lastSignalBar  := bar_index
+            lastGrade      := isAPlus ? "A+ SNIPER" : "STANDARD"
+            refEdge         = (bslSweepActive and bslSweepWick > close) ? math.max(sz.top, bslSweepWick) : sz.top
+            rawSL           = refEdge + (0.25 * atr14)
+            minSL           = close + (1.20 * atr14)
+            tradeEntry     := close
+            tradeSL        := math.max(rawSL, minSL)
+            activeSL       := tradeSL
+            slDist          = tradeSL - tradeEntry
+            tradeTP1       := tradeEntry - (slDist * 1.8)
+            tradeTP2       := f_calcTP2(-1, tradeEntry, slDist)
+            tp1Hit         := false
+
+            acctBal         = math.max(strategy.initial_capital + strategy.netprofit, 1000.0)
+            pv              = syminfo.pointvalue > 0 ? syminfo.pointvalue : 1.0
+            posQty          = math.max(math.round((acctBal * (i_riskPct * 0.01)) / (slDist * pv), 2), 0.01)
+            netProfAtEntry := strategy.netprofit
+
+            strategy.entry("Short", strategy.short, qty=posQty, comment=lastGrade)
+
+            label.new(bar_index, high + atr14 * 0.35, isAPlus ? "▼ A+" : "▼", style=label.style_none, textcolor=#f23645, size=size.small)
+            line.delete(lnEntry), line.delete(lnSL), line.delete(lnTP1), line.delete(lnTP2)
+            lnEntry := line.new(bar_index, tradeEntry, bar_index + 12, tradeEntry, color=color.new(color.white, 30), width=1)
+            lnSL    := line.new(bar_index, activeSL,   bar_index + 12, activeSL,   color=color.new(#f23645, 20), width=1, style=line.style_dashed)
+            lnTP1   := line.new(bar_index, tradeTP1,   bar_index + 12, tradeTP1,   color=color.new(#089981, 35), width=1, style=line.style_dotted)
+            lnTP2   := line.new(bar_index, tradeTP2,   bar_index + 12, tradeTP2,   color=color.new(#089981, 10), width=1)
+
+// Manage Open Position: 50% Partial at 1.8R & Move Stop Loss to Exact Breakeven
+if strategy.position_size > 0
+    if not tp1Hit and high >= tradeTP1
+        tp1Hit   := true
+        activeSL := tradeEntry
+        line.set_y1(lnSL, activeSL), line.set_y2(lnSL, activeSL)
+    strategy.exit("TP1-L", from_entry="Long", qty_percent=50, limit=tradeTP1, stop=activeSL)
+    strategy.exit("TP2-L", from_entry="Long", limit=tradeTP2, stop=activeSL)
+    line.set_x2(lnEntry, bar_index + 4), line.set_x2(lnSL, bar_index + 4)
+    line.set_x2(lnTP1, bar_index + 4),   line.set_x2(lnTP2, bar_index + 4)
+
+if strategy.position_size < 0
+    if not tp1Hit and low <= tradeTP1
+        tp1Hit   := true
+        activeSL := tradeEntry
+        line.set_y1(lnSL, activeSL), line.set_y2(lnSL, activeSL)
+    strategy.exit("TP1-S", from_entry="Short", qty_percent=50, limit=tradeTP1, stop=activeSL)
+    strategy.exit("TP2-S", from_entry="Short", limit=tradeTP2, stop=activeSL)
+    line.set_x2(lnEntry, bar_index + 4), line.set_x2(lnSL, bar_index + 4)
+    line.set_x2(lnTP1, bar_index + 4),   line.set_x2(lnTP2, bar_index + 4)
+
+// ============================================================================
+// 7. CLEAN CURRENT-DAY KEY LEVELS & MINIMALIST HUD
+// ============================================================================
+var line lnPDH   = line.new(na, na, na, na, color=color.new(#f23645, 45), width=1)
+var line lnPDL   = line.new(na, na, na, na, color=color.new(#089981, 45), width=1)
+var line lnAsiaH = line.new(na, na, na, na, color=color.new(#2962ff, 50), width=1, style=line.style_dashed)
+var line lnAsiaL = line.new(na, na, na, na, color=color.new(#2962ff, 50), width=1, style=line.style_dashed)
+var line lnEq    = line.new(na, na, na, na, color=color.new(#787b86, 55), width=1, style=line.style_dotted)
+
+var label lbPDH   = label.new(na, na, "PDH",   style=label.style_none, textcolor=color.new(#f23645, 30), size=size.tiny)
+var label lbPDL   = label.new(na, na, "PDL",   style=label.style_none, textcolor=color.new(#089981, 30), size=size.tiny)
+var label lbAsiaH = label.new(na, na, "ASIA H", style=label.style_none, textcolor=color.new(#2962ff, 30), size=size.tiny)
+var label lbAsiaL = label.new(na, na, "ASIA L", style=label.style_none, textcolor=color.new(#2962ff, 30), size=size.tiny)
+var label lbEq    = label.new(na, na, "H1 EQ",  style=label.style_none, textcolor=color.new(#787b86, 30), size=size.tiny)
+
+if barstate.islast and i_showLevels
+    xStart = math.max(dayStartBi, bar_index - 288)
+    xEnd   = bar_index + 5
+    line.set_xy1(lnPDH, xStart, pdh), line.set_xy2(lnPDH, xEnd, pdh), label.set_xy(lbPDH, xEnd + 2, pdh)
+    line.set_xy1(lnPDL, xStart, pdl), line.set_xy2(lnPDL, xEnd, pdl), label.set_xy(lbPDL, xEnd + 2, pdl)
+    line.set_xy1(lnEq,  xStart, h1Eq), line.set_xy2(lnEq, xEnd, h1Eq), label.set_xy(lbEq,  xEnd + 2, h1Eq)
+    if asiaValid and not na(asiaHigh)
+        line.set_xy1(lnAsiaH, xStart, asiaHigh), line.set_xy2(lnAsiaH, xEnd, asiaHigh), label.set_xy(lbAsiaH, xEnd + 2, asiaHigh)
+        line.set_xy1(lnAsiaL, xStart, asiaLow),  line.set_xy2(lnAsiaL, xEnd, asiaLow),  label.set_xy(lbAsiaL, xEnd + 2, asiaLow)
+
+var table hud = table.new(position.top_right, 2, 5, bgcolor=color.new(#131722, 15), border_color=color.new(#363a45, 50), border_width=1)
+if barstate.islast and i_showHUD
+    zoneTxt = (inDiscount and inPremium) ? "EQ BUFFER" : inDiscount ? "DISCOUNT" : "PREMIUM"
+    swpTxt  = sslSweepActive and bslSweepActive ? "BOTH (24b)" : sslSweepActive ? "SSL ACTIVE" : bslSweepActive ? "BSL ACTIVE" : "NONE"
+    statTxt = dailyLocked ? "LOCKED (2L)" : not shockOk ? "SHOCK PAUSE" : not cooldownOk ? "COOLDOWN" : not sessionOk ? "ROLLOVER/OFF" : "ARMED"
+    statCol = statTxt == "ARMED" ? #089981 : #ff9800
+
+    table.cell(hud, 0, 0, "H1 BIAS",   text_color=#787b86, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 0, h1Bull ? "BULLISH" : "BEARISH", text_color=h1Bull ? #089981 : #f23645, text_size=size.tiny, text_halign=text.align_right)
+    table.cell(hud, 0, 1, "DEALING",   text_color=#787b86, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 1, zoneTxt,     text_color=#d1d4dc, text_size=size.tiny, text_halign=text.align_right)
+    table.cell(hud, 0, 2, "LIQ SWEEP", text_color=#787b86, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 2, swpTxt,      text_color=swpTxt == "NONE" ? #787b86 : #2962ff, text_size=size.tiny, text_halign=text.align_right)
+    table.cell(hud, 0, 3, "ENGINE",    text_color=#787b86, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 3, statTxt,     text_color=statCol, text_size=size.tiny, text_halign=text.align_right)
+    table.cell(hud, 0, 4, "LAST SIG",  text_color=#787b86, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 4, lastGrade,   text_color=lastGrade == "A+ SNIPER" ? #089981 : #d1d4dc, text_size=size.tiny, text_halign=text.align_right)
