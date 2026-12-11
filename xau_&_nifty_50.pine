@@ -1,0 +1,825 @@
+//@version=6
+indicator("Apex Institutional Flow [XAUUSD & NIFTY 50]", shorttitle = "Apex Flow [SMC+VWAP]", overlay = true, max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500)
+
+// ============================================================================
+// USER-DEFINED TYPES (SMC ZONES: OB -> BREAKER, FVG -> iFVG, SUPPLY / DEMAND)
+// ============================================================================
+type Zone
+    box    bx
+    float  top
+    float  btm
+    bool   isBull
+    bool   isInverted
+    string kind
+    int    bornBar
+
+// ============================================================================
+// INPUT PARAMETERS
+// ============================================================================
+string grp1 = "1. Top-Down MTF & Asset Microstructure"
+string htf1Tf         = input.timeframe("60", "Intermediate HTF (Structure)", group = grp1)
+string htf2Tf         = input.timeframe("240", "Macro HTF (Institutional Bias)", group = grp1)
+bool   strictHtf      = input.bool(true, "Enforce Top-Down HTF Alignment", group = grp1)
+bool   useFutVolProxy = input.bool(true, "Auto-Bridge NSE:NIFTY1! Volume on Spot Nifty", group = grp1)
+string niftyProxySym  = input.string("NSE:NIFTY1!", "Nifty Futures Volume Ticker", group = grp1)
+
+string grp2 = "2. Liquidity Sweeps (BSL/SSL), Dow & SMC"
+int    swingLen       = input.int(5, "Dow Swing & BSL/SSL Pivot Length", minval = 2, maxval = 20, group = grp2)
+int    sweepWindow    = input.int(4, "Liquidity Sweep Active Memory (Bars)", minval = 1, maxval = 12, group = grp2)
+float  fvgAtrMin      = input.float(0.25, "Min FVG Displacement Size (ATR Mult)", minval = 0.05, step = 0.05, group = grp2)
+float  dispAtrMin     = input.float(0.45, "Min OB / BOS Displacement Body (ATR Mult)", minval = 0.10, step = 0.05, group = grp2)
+int    maxZones       = input.int(6, "Max Active Zones Per Category", minval = 2, maxval = 15, group = grp2)
+bool   showOB         = input.bool(true, "Show Order Blocks (Supply/Demand) & Breakers", group = grp2)
+bool   showFVG        = input.bool(true, "Show Fair Value Gaps (FVG) & iFVG", group = grp2)
+bool   showLiqLines   = input.bool(true, "Show BSL / SSL Rays & PDH / PDL Levels", group = grp2)
+
+string grp3 = "3. Institutional EMA Stack & Session VWAP"
+int    emaFastLen     = input.int(9, "Momentum EMA (Intraday Trigger)", minval = 2, group = grp3)
+int    emaMidLen      = input.int(21, "Pullback EMA (Dynamic Value)", minval = 5, group = grp3)
+int    emaTrendLen    = input.int(50, "Secondary Trend EMA (Dow Mean)", minval = 10, group = grp3)
+int    emaMacroLen    = input.int(200, "Institutional Baseline EMA", minval = 50, group = grp3)
+float  vwapBandMult   = input.float(1.0, "VWAP Institutional Value Band (±σ)", minval = 0.5, step = 0.25, group = grp3)
+bool   showEma        = input.bool(true, "Plot Intraday EMA Ribbon (9 / 21 / 50)", group = grp3)
+bool   showMacroEma   = input.bool(true, "Plot 200 Institutional EMA", group = grp3)
+bool   showVwap       = input.bool(true, "Plot Session VWAP & ±σ Bands", group = grp3)
+
+string grp4 = "4. Drawdown Armor & 1.5R+ Execution Engine"
+int    minScore       = input.int(4, "Min Confluence Score (3=Active, 4=Inst, 5=Sniper)", minval = 2, maxval = 6, group = grp4)
+string exitMode       = input.string("Dual Target (50% TP1 + 50% TP2)", "Exit Architecture", options = ["Dual Target (50% TP1 + 50% TP2)", "Single Target (100% at TP1)"], group = grp4)
+float  rr1            = input.float(1.5, "TP1 Profit Ratio (Min 1.5R)", minval = 1.5, step = 0.1, group = grp4)
+float  rr2            = input.float(2.5, "TP2 Runner Profit Ratio (R)", minval = 1.8, step = 0.1, group = grp4)
+float  beTriggerR     = input.float(1.0, "Auto-Breakeven Stop Trigger (R)", minval = 0.5, step = 0.1, group = grp4)
+float  slAtrBuf       = input.float(0.25, "Stop-Loss Buffer Beyond Sweep Wick (ATR)", minval = 0.05, step = 0.05, group = grp4)
+bool   useKillzones   = input.bool(true, "Enforce Asset Killzones (Gold LDN/NY | Nifty IST)", group = grp4)
+bool   forceNiftyEod  = input.bool(true, "Auto Square-Off Nifty Intraday at 15:15 IST", group = grp4)
+int    maxDailyTrades = input.int(3, "Max Trades Per Session", minval = 1, maxval = 10, group = grp4)
+int    maxConsecLoss  = input.int(2, "Daily Consecutive Loss Circuit Breaker", minval = 1, maxval = 5, group = grp4)
+bool   confirmClose   = input.bool(true, "Confirm Signals on Bar Close (Zero Repaint)", group = grp4)
+bool   showHud        = input.bool(true, "Display Institutional Telemetry HUD", group = grp4)
+
+// ============================================================================
+// GLOBAL SERIES & ASSET DETECTION (EVALUATED EVERY BAR FOR PINE V6 SAFETY)
+// ============================================================================
+string tickerUp  = str.upper(syminfo.ticker)
+bool   isNifty   = str.contains(tickerUp, "NIFTY") or syminfo.prefix == "NSE"
+bool   isGold    = str.contains(tickerUp, "XAU") or str.contains(tickerUp, "GOLD") or str.contains(tickerUp, "GC")
+
+float  atrVal    = nz(ta.atr(14), syminfo.mintick * 10)
+float  emaFast   = ta.ema(close, emaFastLen)
+float  emaMid    = ta.ema(close, emaMidLen)
+float  emaTrend  = ta.ema(close, emaTrendLen)
+float  emaMacro  = ta.ema(close, emaMacroLen)
+float  pivHi     = ta.pivothigh(high, swingLen, swingLen)
+float  pivLo     = ta.pivotlow(low, swingLen, swingLen)
+float  lowest5   = ta.lowest(low, 5)
+float  highest5  = ta.highest(high, 5)
+bool   newDay    = timeframe.change("1D")
+
+// ============================================================================
+// TOP-DOWN MULTI-TIMEFRAME ENGINE (NON-REPAINTING CONFIRMED HTF BARS)
+// ============================================================================
+f_htfPack() =>
+    float e21 = ta.ema(close, 21)
+    float e50 = ta.ema(close, 50)
+    float hh  = ta.highest(high, 10)
+    float ll  = ta.lowest(low, 10)
+    [close[1], e21[1], e50[1], hh[1], ll[1]]
+
+[htf1C, htf1E21, htf1E50, htf1Hi, htf1Lo] = request.security(syminfo.tickerid, htf1Tf, f_htfPack(), lookahead = barmerge.lookahead_on)
+[htf2C, htf2E21, htf2E50, htf2Hi, htf2Lo] = request.security(syminfo.tickerid, htf2Tf, f_htfPack(), lookahead = barmerge.lookahead_on)
+[pdh, pdl]                                = request.security(syminfo.tickerid, "1D", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+
+int htf1Bias = (htf1C > htf1E21 and htf1E21 >= htf1E50) ? 1 : (htf1C < htf1E21 and htf1E21 <= htf1E50) ? -1 : 0
+int htf2Bias = (htf2C > htf2E21 and htf2E21 >= htf2E50) ? 1 : (htf2C < htf2E21 and htf2E21 <= htf2E50) ? -1 : 0
+int mtfScore = htf1Bias + htf2Bias
+
+// ============================================================================
+// SESSION VWAP + ±σ BANDS (WITH AUTOMATIC NIFTY1! FUTURES VOLUME BRIDGE)
+// ============================================================================
+string volTicker     = (useFutVolProxy and isNifty) ? niftyProxySym : syminfo.tickerid
+float  proxyVol      = request.security(volTicker, timeframe.period, volume)
+bool   hasNativeVol  = not na(volume) and volume > 0
+bool   usingProxyVol = not hasNativeVol and (not na(proxyVol) and proxyVol > 0)
+float  effVol        = hasNativeVol ? volume : (usingProxyVol ? proxyVol : math.max(high - low, syminfo.mintick))
+
+var float sumPV  = 0.0
+var float sumV   = 0.0
+var float sumP2V = 0.0
+
+if newDay or barstate.isfirst
+    sumPV  := hlc3 * effVol
+    sumV   := effVol
+    sumP2V := hlc3 * hlc3 * effVol
+else
+    sumPV  += hlc3 * effVol
+    sumV   += effVol
+    sumP2V += hlc3 * hlc3 * effVol
+
+float vwapVal   = sumV > 0 ? sumPV / sumV : hlc3
+float vwapVar   = sumV > 0 ? math.max((sumP2V / sumV) - (vwapVal * vwapVal), 0.0) : 0.0
+float vwapStdev = math.sqrt(vwapVar)
+float vwapUpper = vwapVal + vwapStdev * vwapBandMult
+float vwapLower = vwapVal - vwapStdev * vwapBandMult
+
+// ============================================================================
+// KILLZONES & SESSION LIQUIDITY RANGE (ASIAN RANGE GOLD / 9:15-9:30 IB NIFTY)
+// ============================================================================
+bool isIntradayTf  = timeframe.in_seconds(timeframe.period) <= 1800
+bool inRangeWindow = isNifty ? not na(time(timeframe.period, "0915-0930", "Asia/Kolkata")) : not na(time(timeframe.period, "1900-0100", "America/New_York"))
+bool goldKillzone  = not na(time(timeframe.period, "0200-0530", "America/New_York")) or not na(time(timeframe.period, "0700-1130", "America/New_York"))
+bool niftyKillzone = not na(time(timeframe.period, "0930-1145", "Asia/Kolkata")) or not na(time(timeframe.period, "1300-1500", "Asia/Kolkata"))
+bool niftyEodExit  = isNifty and isIntradayTf and not na(time(timeframe.period, "1515-1530", "Asia/Kolkata"))
+
+bool inKillzone = not useKillzones or not isIntradayTf or (isNifty ? niftyKillzone : goldKillzone)
+
+var float sessHi       = na
+var float sessLo       = na
+var bool  sessBslSwept = false
+var bool  sessSslSwept = false
+
+if inRangeWindow and not inRangeWindow[1]
+    sessHi       := high
+    sessLo       := low
+    sessBslSwept := false
+    sessSslSwept := false
+else if inRangeWindow
+    sessHi := na(sessHi) ? high : math.max(sessHi, high)
+    sessLo := na(sessLo) ? low  : math.min(sessLo, low)
+
+// ============================================================================
+// DOW THEORY STRUCTURE & 3-TIER BSL / SSL LIQUIDITY SWEEP ENGINE
+// ============================================================================
+var float activeBSL   = na
+var float prevSH      = na
+var bool  bslIntact   = false
+var line  bslLine     = na
+
+var float activeSSL   = na
+var float prevSL      = na
+var bool  sslIntact   = false
+var line  sslLine     = na
+
+var bool  pdhSwept    = false
+var bool  pdlSwept    = false
+var int   dowTrend    = 0
+
+if newDay
+    pdhSwept := false
+    pdlSwept := false
+
+if not na(pivHi)
+    prevSH    := activeBSL
+    activeBSL := pivHi
+    bslIntact := true
+    if showLiqLines
+        bslLine := line.new(bar_index - swingLen, pivHi, bar_index, pivHi, color = color.new(#FF5252, 25), width = 1, style = line.style_dotted)
+
+if not na(pivLo)
+    prevSL    := activeSSL
+    activeSSL := pivLo
+    sslIntact := true
+    if showLiqLines
+        sslLine := line.new(bar_index - swingLen, pivLo, bar_index, pivLo, color = color.new(#00E676, 25), width = 1, style = line.style_dotted)
+
+if bslIntact and not na(bslLine)
+    line.set_x2(bslLine, bar_index)
+if sslIntact and not na(sslLine)
+    line.set_x2(sslLine, bar_index)
+
+// Detect BSL Sweeps (Raid above resting liquidity + close back below) & Bullish BOS/CHoCH
+bool bslSweepNow = false
+bool sslSweepNow = false
+bool bullStructBreak = false
+bool bearStructBreak = false
+
+float bodySize = math.abs(close - open)
+bool  isDisp   = bodySize >= atrVal * dispAtrMin
+
+// 1. Swing BSL check
+if bslIntact and not na(activeBSL)
+    if high > activeBSL and close < activeBSL
+        bslSweepNow := true
+        bslIntact   := false
+    else if close > activeBSL
+        bullStructBreak := true
+        dowTrend        := 1
+        bslIntact       := false
+
+// 2. Swing SSL check
+if sslIntact and not na(activeSSL)
+    if low < activeSSL and close > activeSSL
+        sslSweepNow := true
+        sslIntact   := false
+    else if close < activeSSL
+        bearStructBreak := true
+        dowTrend        := -1
+        sslIntact       := false
+
+// 3. Session Range (Asian Range / Nifty IB) BSL & SSL sweeps
+if not inRangeWindow and not na(sessHi) and not sessBslSwept
+    if high > sessHi and close < sessHi
+        bslSweepNow  := true
+        sessBslSwept := true
+    else if close > sessHi + atrVal * 0.5
+        sessBslSwept := true
+
+if not inRangeWindow and not na(sessLo) and not sessSslSwept
+    if low < sessLo and close > sessLo
+        sslSweepNow  := true
+        sessSslSwept := true
+    else if close < sessLo - atrVal * 0.5
+        sessSslSwept := true
+
+// 4. Previous Day High / Low (PDH / PDL) Liquidity Sweeps
+bool sweptPdhNow = false
+bool sweptPdlNow = false
+if not na(pdh) and not pdhSwept
+    if high > pdh and close < pdh
+        bslSweepNow := true
+        sweptPdhNow := true
+        pdhSwept    := true
+    else if close > pdh + atrVal * 0.6
+        pdhSwept := true
+
+if not na(pdl) and not pdlSwept
+    if low < pdl and close > pdl
+        sslSweepNow := true
+        sweptPdlNow := true
+        pdlSwept    := true
+    else if close < pdl - atrVal * 0.6
+        pdlSwept := true
+
+// Sweep memory window for multi-bar sweep -> displacement sequences
+var int   lastSslSweepBar = -999
+var float lastSslSweepLow = na
+var bool  lastSweepWasPdl = false
+
+var int   lastBslSweepBar = -999
+var float lastBslSweepHi  = na
+var bool  lastSweepWasPdh = false
+
+if sslSweepNow
+    lastSslSweepBar := bar_index
+    lastSslSweepLow := low
+    lastSweepWasPdl := sweptPdlNow
+    label.new(bar_index, low, text = "SSL $$$", color = color.new(#00C853, 15), textcolor = color.white, style = label.style_label_up, size = size.tiny)
+
+if bslSweepNow
+    lastBslSweepBar := bar_index
+    lastBslSweepHi  := high
+    lastSweepWasPdh := sweptPdhNow
+    label.new(bar_index, high, text = "BSL $$$", color = color.new(#D50000, 15), textcolor = color.white, style = label.style_label_down, size = size.tiny)
+
+bool recentSslSweep = (bar_index - lastSslSweepBar) <= sweepWindow
+bool recentBslSweep = (bar_index - lastBslSweepBar) <= sweepWindow
+
+// ============================================================================
+// SMC ARSENAL: ORDER BLOCKS (SUPPLY/DEMAND) -> BREAKERS & FVG -> iFVG
+// ============================================================================
+var array<Zone> obZones  = array.new<Zone>()
+var array<Zone> fvgZones = array.new<Zone>()
+
+bool flippedBullBB   = false
+bool flippedBearBB   = false
+bool flippedBullIFVG = false
+bool flippedBearIFVG = false
+
+// Update & Invert Existing Order Blocks / Breakers
+int obSize = array.size(obZones)
+if obSize > 0
+    for i = obSize - 1 to 0
+        Zone z = array.get(obZones, i)
+        if not na(z.bx)
+            box.set_right(z.bx, bar_index + 4)
+        if bar_index > z.bornBar
+            if bar_index - z.bornBar > 160
+                if not na(z.bx)
+                    box.delete(z.bx)
+                array.remove(obZones, i)
+            else if z.isBull and close < z.btm
+                if not z.isInverted
+                    z.isBull     := false
+                    z.isInverted := true
+                    z.kind       := "BEAR BB"
+                    flippedBearBB := true
+                    if not na(z.bx)
+                        box.set_bgcolor(z.bx, color.new(#FF6D00, 84))
+                        box.set_border_color(z.bx, color.new(#FF6D00, 25))
+                        box.set_border_style(z.bx, line.style_dashed)
+                        box.set_text(z.bx, "BEAR BB")
+                        box.set_text_color(z.bx, color.new(#FFAB40, 10))
+                    array.set(obZones, i, z)
+                else
+                    if not na(z.bx)
+                        box.delete(z.bx)
+                    array.remove(obZones, i)
+            else if not z.isBull and close > z.top
+                if not z.isInverted
+                    z.isBull     := true
+                    z.isInverted := true
+                    z.kind       := "BULL BB"
+                    flippedBullBB := true
+                    if not na(z.bx)
+                        box.set_bgcolor(z.bx, color.new(#00B8D4, 84))
+                        box.set_border_color(z.bx, color.new(#00E5FF, 25))
+                        box.set_border_style(z.bx, line.style_dashed)
+                        box.set_text(z.bx, "BULL BB")
+                        box.set_text_color(z.bx, color.new(#84FFFF, 10))
+                    array.set(obZones, i, z)
+                else
+                    if not na(z.bx)
+                        box.delete(z.bx)
+                    array.remove(obZones, i)
+
+// Update & Invert Existing FVGs -> iFVGs
+int fvgSize = array.size(fvgZones)
+if fvgSize > 0
+    for i = fvgSize - 1 to 0
+        Zone z = array.get(fvgZones, i)
+        if not na(z.bx)
+            box.set_right(z.bx, bar_index + 4)
+        if bar_index > z.bornBar
+            if bar_index - z.bornBar > 120
+                if not na(z.bx)
+                    box.delete(z.bx)
+                array.remove(fvgZones, i)
+            else if z.isBull and close < z.btm
+                if not z.isInverted
+                    z.isBull        := false
+                    z.isInverted    := true
+                    z.kind          := "BEAR iFVG"
+                    flippedBearIFVG := true
+                    if not na(z.bx)
+                        box.set_bgcolor(z.bx, color.new(#AA00FF, 85))
+                        box.set_border_color(z.bx, color.new(#E040FB, 30))
+                        box.set_border_style(z.bx, line.style_dotted)
+                        box.set_text(z.bx, "BEAR iFVG")
+                        box.set_text_color(z.bx, color.new(#EA80FC, 10))
+                    array.set(fvgZones, i, z)
+                else
+                    if not na(z.bx)
+                        box.delete(z.bx)
+                    array.remove(fvgZones, i)
+            else if not z.isBull and close > z.top
+                if not z.isInverted
+                    z.isBull        := true
+                    z.isInverted    := true
+                    z.kind          := "BULL iFVG"
+                    flippedBullIFVG := true
+                    if not na(z.bx)
+                        box.set_bgcolor(z.bx, color.new(#00BFA5, 85))
+                        box.set_border_color(z.bx, color.new(#64FFDA, 30))
+                        box.set_border_style(z.bx, line.style_dotted)
+                        box.set_text(z.bx, "BULL iFVG")
+                        box.set_text_color(z.bx, color.new(#A7FFEB, 10))
+                    array.set(fvgZones, i, z)
+                else
+                    if not na(z.bx)
+                        box.delete(z.bx)
+                    array.remove(fvgZones, i)
+
+// Spawn New Institutional Order Blocks (Dow Demand / Supply Origin Bases)
+if bullStructBreak and isDisp
+    int obIdx = 1
+    float minL = low[1]
+    for k = 1 to 6
+        if close[k] < open[k] and low[k] <= minL
+            minL  := low[k]
+            obIdx := k
+    float obTop = (high[obIdx] - low[obIdx]) <= atrVal * 1.4 ? high[obIdx] : math.max(open[obIdx], close[obIdx])
+    float obBtm = low[obIdx]
+    box newBx = na
+    if showOB
+        newBx := box.new(bar_index - obIdx, obTop, bar_index + 4, obBtm,
+              border_color = color.new(#00E676, 35), border_width = 1, bgcolor = color.new(#00E676, 86),
+              text = "DEMAND OB", text_size = size.tiny, text_color = color.new(#69F0AE, 15), text_halign = text.align_right)
+    if array.size(obZones) >= maxZones
+        Zone old = array.shift(obZones)
+        if not na(old.bx)
+            box.delete(old.bx)
+    array.push(obZones, Zone.new(newBx, obTop, obBtm, true, false, "DEMAND OB", bar_index))
+
+if bearStructBreak and isDisp
+    int obIdx = 1
+    float maxH = high[1]
+    for k = 1 to 6
+        if close[k] > open[k] and high[k] >= maxH
+            maxH  := high[k]
+            obIdx := k
+    float obTop = high[obIdx]
+    float obBtm = (high[obIdx] - low[obIdx]) <= atrVal * 1.4 ? low[obIdx] : math.min(open[obIdx], close[obIdx])
+    box newBx = na
+    if showOB
+        newBx := box.new(bar_index - obIdx, obTop, bar_index + 4, obBtm,
+              border_color = color.new(#FF5252, 35), border_width = 1, bgcolor = color.new(#FF5252, 86),
+              text = "SUPPLY OB", text_size = size.tiny, text_color = color.new(#FF8A80, 15), text_halign = text.align_right)
+    if array.size(obZones) >= maxZones
+        Zone old = array.shift(obZones)
+        if not na(old.bx)
+            box.delete(old.bx)
+    array.push(obZones, Zone.new(newBx, obTop, obBtm, false, false, "SUPPLY OB", bar_index))
+
+// Spawn New Fair Value Gaps (FVG)
+bool newBullFVG = low > high[2] and close[1] > open[1] and (low - high[2]) >= atrVal * fvgAtrMin
+bool newBearFVG = high < low[2] and close[1] < open[1] and (low[2] - high) >= atrVal * fvgAtrMin
+
+if newBullFVG
+    box fBx = na
+    if showFVG
+        fBx := box.new(bar_index - 2, low, bar_index + 4, high[2],
+              border_color = color.new(#2979FF, 45), border_width = 1, bgcolor = color.new(#2979FF, 88),
+              text = "FVG", text_size = size.tiny, text_color = color.new(#82B1FF, 20), text_halign = text.align_right)
+    if array.size(fvgZones) >= maxZones
+        Zone old = array.shift(fvgZones)
+        if not na(old.bx)
+            box.delete(old.bx)
+    array.push(fvgZones, Zone.new(fBx, low, high[2], true, false, "BULL FVG", bar_index))
+
+if newBearFVG
+    box fBx = na
+    if showFVG
+        fBx := box.new(bar_index - 2, low[2], bar_index + 4, high,
+              border_color = color.new(#FF1744, 45), border_width = 1, bgcolor = color.new(#FF1744, 88),
+              text = "FVG", text_size = size.tiny, text_color = color.new(#FF8A80, 20), text_halign = text.align_right)
+    if array.size(fvgZones) >= maxZones
+        Zone old = array.shift(fvgZones)
+        if not na(old.bx)
+            box.delete(old.bx)
+    array.push(fvgZones, Zone.new(fBx, low[2], high, false, false, "BEAR FVG", bar_index))
+
+// Check Active Zone Mitigations (OB / Breaker / FVG / iFVG)
+bool touchBullOB  = flippedBullBB
+bool touchBearOB  = flippedBearBB
+bool touchBullFVG = flippedBullIFVG
+bool touchBearFVG = flippedBearIFVG
+
+int curObCount = array.size(obZones)
+if curObCount > 0
+    for i = 0 to curObCount - 1
+        Zone z = array.get(obZones, i)
+        if z.isBull and low <= z.top + atrVal * 0.15 and close >= z.btm
+            touchBullOB := true
+        if not z.isBull and high >= z.btm - atrVal * 0.15 and close <= z.top
+            touchBearOB := true
+
+int curFvgCount = array.size(fvgZones)
+if curFvgCount > 0
+    for i = 0 to curFvgCount - 1
+        Zone z = array.get(fvgZones, i)
+        if z.isBull and low <= z.top + atrVal * 0.10 and close >= z.btm
+            touchBullFVG := true
+        if not z.isBull and high >= z.btm - atrVal * 0.10 and close <= z.top
+            touchBearFVG := true
+
+// ============================================================================
+// CONFLUENCE SCORING & TOP-DOWN INSTITUTIONAL GATES
+// ============================================================================
+bool vwapChop      = math.abs(emaFast - emaMid) < atrVal * 0.08 and math.abs(close - vwapVal) < atrVal * 0.20
+bool bullVwapAlign = not vwapChop and (close > vwapVal or (recentSslSweep and low <= vwapLower))
+bool bearVwapAlign = not vwapChop and (close < vwapVal or (recentBslSweep and high >= vwapUpper))
+
+bool bullEmaAlign  = (emaFast > emaMid and close > emaFast) or (dowTrend == 1 and close > emaTrend)
+bool bearEmaAlign  = (emaFast < emaMid and close < emaFast) or (dowTrend == -1 and close < emaTrend)
+
+int longScore  = (recentSslSweep ? 2 : 0) + (touchBullOB ? 1 : 0) + ((touchBullFVG or bullStructBreak) ? 1 : 0) + (bullVwapAlign ? 1 : 0) + (bullEmaAlign ? 1 : 0)
+int shortScore = (recentBslSweep ? 2 : 0) + (touchBearOB ? 1 : 0) + ((touchBearFVG or bearStructBreak) ? 1 : 0) + (bearVwapAlign ? 1 : 0) + (bearEmaAlign ? 1 : 0)
+
+bool htfLongOk  = not strictHtf or mtfScore >= 0 or (recentSslSweep and lastSweepWasPdl)
+bool htfShortOk = not strictHtf or mtfScore <= 0 or (recentBslSweep and lastSweepWasPdh)
+
+float candleRange = math.max(high - low, syminfo.mintick)
+bool  bullConfirm = close > open and (close > high[1] or (close - low) >= candleRange * 0.60)
+bool  bearConfirm = close < open and (close < low[1]  or (high - close) >= candleRange * 0.60)
+
+bool hasBullCatalyst = recentSslSweep or touchBullOB or touchBullFVG
+bool hasBearCatalyst = recentBslSweep or touchBearOB or touchBearFVG
+
+// ============================================================================
+// STATEFUL TRADE ENGINE, DRAWDOWN CIRCUIT BREAKER & TELEMETRY TRACKING
+// ============================================================================
+var int   posDir            = 0
+var float posEntry          = na
+var float posSL             = na
+var float posInitRisk       = na
+var float posTP1            = na
+var float posTP2            = na
+var bool  tp1Reached        = false
+var bool  beLocked          = false
+
+var line  lnEntry           = na
+var line  lnSL              = na
+var line  lnTP1             = na
+var line  lnTP2             = na
+
+var int   dailyTrades       = 0
+var int   dailyConsecLosses = 0
+var int   totalTrades       = 0
+var int   winTrades         = 0
+var int   lossTrades        = 0
+var int   beTrades          = 0
+var float cumR              = 0.0
+var float peakR             = 0.0
+var float maxDdR            = 0.0
+var float grossWinR         = 0.0
+var float grossLossR        = 0.0
+
+if newDay
+    dailyTrades       := 0
+    dailyConsecLosses := 0
+
+bool isDualTarget  = exitMode == "Dual Target (50% TP1 + 50% TP2)"
+bool circuitLocked = dailyTrades >= maxDailyTrades or dailyConsecLosses >= maxConsecLoss
+
+// 1. Manage Open Position First (Prevents Same-Bar Entry/Exit Phantom Fills)
+bool exitTriggered = false
+if posDir != 0
+    line.set_x2(lnEntry, bar_index)
+    line.set_x2(lnSL, bar_index)
+    line.set_x2(lnTP1, bar_index)
+    if not na(lnTP2)
+        line.set_x2(lnTP2, bar_index)
+
+    // Nifty 15:15 IST Mandatory Intraday Square-Off
+    if forceNiftyEod and niftyEodExit
+        float openLegR  = posDir == 1 ? (close - posEntry) / posInitRisk : (posEntry - close) / posInitRisk
+        float realizedR = (isDualTarget and tp1Reached) ? (0.5 * rr1 + 0.5 * openLegR) : openLegR
+        totalTrades += 1
+        if realizedR > 0.05
+            winTrades         += 1
+            grossWinR         += realizedR
+            dailyConsecLosses := 0
+        else if realizedR < -0.05
+            lossTrades        += 1
+            grossLossR        += math.abs(realizedR)
+            dailyConsecLosses += 1
+        else
+            beTrades += 1
+        cumR          += realizedR
+        peakR         := math.max(peakR, cumR)
+        maxDdR        := math.max(maxDdR, peakR - cumR)
+        label.new(bar_index, close, text = "EOD EXIT (" + str.tostring(realizedR, "0.00") + "R)", color = color.new(#455A64, 10), textcolor = color.white, style = label.style_label_left, size = size.tiny)
+        posDir        := 0
+        exitTriggered := true
+
+    else if posDir == 1
+        // Conservative worst-case priority: check Stop-Loss first
+        if low <= posSL
+            float realizedR = tp1Reached ? (0.5 * rr1) : (beLocked ? 0.0 : -1.0)
+            totalTrades += 1
+            if tp1Reached
+                winTrades         += 1
+                grossWinR         += realizedR
+                dailyConsecLosses := 0
+                label.new(bar_index, posSL, text = "RUNNER BE (+" + str.tostring(realizedR, "0.00") + "R)", color = color.new(#00897B, 15), textcolor = color.white, style = label.style_label_up, size = size.tiny)
+            else if beLocked
+                beTrades += 1
+                label.new(bar_index, posSL, text = "BE STOP (0.0R)", color = color.new(#546E7A, 15), textcolor = color.white, style = label.style_label_up, size = size.tiny)
+            else
+                lossTrades        += 1
+                grossLossR        += 1.0
+                dailyConsecLosses += 1
+                label.new(bar_index, posSL, text = "SL (-1.0R)", color = color.new(#D50000, 10), textcolor = color.white, style = label.style_label_up, size = size.tiny)
+            cumR          += realizedR
+            peakR         := math.max(peakR, cumR)
+            maxDdR        := math.max(maxDdR, peakR - cumR)
+            posDir        := 0
+            exitTriggered := true
+        else if isDualTarget and high >= posTP2
+            float realizedR = 0.5 * rr1 + 0.5 * rr2
+            totalTrades       += 1
+            winTrades         += 1
+            grossWinR         += realizedR
+            dailyConsecLosses := 0
+            cumR              += realizedR
+            peakR             := math.max(peakR, cumR)
+            maxDdR            := math.max(maxDdR, peakR - cumR)
+            label.new(bar_index, posTP2, text = "TP2 HIT (+" + str.tostring(realizedR, "0.00") + "R)", color = color.new(#00C853, 5), textcolor = color.white, style = label.style_label_down, size = size.small)
+            posDir            := 0
+            exitTriggered     := true
+        else if not tp1Reached and high >= posTP1
+            if not isDualTarget
+                totalTrades       += 1
+                winTrades         += 1
+                grossWinR         += rr1
+                dailyConsecLosses := 0
+                cumR              += rr1
+                peakR             := math.max(peakR, cumR)
+                maxDdR            := math.max(maxDdR, peakR - cumR)
+                label.new(bar_index, posTP1, text = "TP HIT (+" + str.tostring(rr1, "0.00") + "R)", color = color.new(#00C853, 5), textcolor = color.white, style = label.style_label_down, size = size.small)
+                posDir            := 0
+                exitTriggered     := true
+            else
+                tp1Reached := true
+                beLocked   := true
+                posSL      := posEntry
+                line.set_y1(lnSL, posEntry)
+                line.set_y2(lnSL, posEntry)
+                label.new(bar_index, posTP1, text = "TP1 +" + str.tostring(rr1, "0.0") + "R | SL->BE", color = color.new(#00BFA5, 15), textcolor = color.white, style = label.style_label_down, size = size.tiny)
+        else if not beLocked and high >= posEntry + posInitRisk * beTriggerR
+            beLocked := true
+            posSL    := posEntry
+            line.set_y1(lnSL, posEntry)
+            line.set_y2(lnSL, posEntry)
+
+    else if posDir == -1
+        if high >= posSL
+            float realizedR = tp1Reached ? (0.5 * rr1) : (beLocked ? 0.0 : -1.0)
+            totalTrades += 1
+            if tp1Reached
+                winTrades         += 1
+                grossWinR         += realizedR
+                dailyConsecLosses := 0
+                label.new(bar_index, posSL, text = "RUNNER BE (+" + str.tostring(realizedR, "0.00") + "R)", color = color.new(#00897B, 15), textcolor = color.white, style = label.style_label_down, size = size.tiny)
+            else if beLocked
+                beTrades += 1
+                label.new(bar_index, posSL, text = "BE STOP (0.0R)", color = color.new(#546E7A, 15), textcolor = color.white, style = label.style_label_down, size = size.tiny)
+            else
+                lossTrades        += 1
+                grossLossR        += 1.0
+                dailyConsecLosses += 1
+                label.new(bar_index, posSL, text = "SL (-1.0R)", color = color.new(#D50000, 10), textcolor = color.white, style = label.style_label_down, size = size.tiny)
+            cumR          += realizedR
+            peakR         := math.max(peakR, cumR)
+            maxDdR        := math.max(maxDdR, peakR - cumR)
+            posDir        := 0
+            exitTriggered := true
+        else if isDualTarget and low <= posTP2
+            float realizedR = 0.5 * rr1 + 0.5 * rr2
+            totalTrades       += 1
+            winTrades         += 1
+            grossWinR         += realizedR
+            dailyConsecLosses := 0
+            cumR              += realizedR
+            peakR             := math.max(peakR, cumR)
+            maxDdR            := math.max(maxDdR, peakR - cumR)
+            label.new(bar_index, posTP2, text = "TP2 HIT (+" + str.tostring(realizedR, "0.00") + "R)", color = color.new(#00C853, 5), textcolor = color.white, style = label.style_label_up, size = size.small)
+            posDir            := 0
+            exitTriggered     := true
+        else if not tp1Reached and low <= posTP1
+            if not isDualTarget
+                totalTrades       += 1
+                winTrades         += 1
+                grossWinR         += rr1
+                dailyConsecLosses := 0
+                cumR              += rr1
+                peakR             := math.max(peakR, cumR)
+                maxDdR            := math.max(maxDdR, peakR - cumR)
+                label.new(bar_index, posTP1, text = "TP HIT (+" + str.tostring(rr1, "0.00") + "R)", color = color.new(#00C853, 5), textcolor = color.white, style = label.style_label_up, size = size.small)
+                posDir            := 0
+                exitTriggered     := true
+            else
+                tp1Reached := true
+                beLocked   := true
+                posSL      := posEntry
+                line.set_y1(lnSL, posEntry)
+                line.set_y2(lnSL, posEntry)
+                label.new(bar_index, posTP1, text = "TP1 +" + str.tostring(rr1, "0.0") + "R | SL->BE", color = color.new(#00BFA5, 15), textcolor = color.white, style = label.style_label_up, size = size.tiny)
+        else if not beLocked and low <= posEntry - posInitRisk * beTriggerR
+            beLocked := true
+            posSL    := posEntry
+            line.set_y1(lnSL, posEntry)
+            line.set_y2(lnSL, posEntry)
+
+// 2. Evaluate Fresh Institutional Entries
+bool barReady    = not confirmClose or barstate.isconfirmed
+bool canOpenNew  = posDir == 0 and not exitTriggered and barReady and inKillzone and not circuitLocked and not niftyEodExit
+
+bool longSignal  = canOpenNew and hasBullCatalyst and bullConfirm and htfLongOk  and longScore >= minScore
+bool shortSignal = canOpenNew and not longSignal and hasBearCatalyst and bearConfirm and htfShortOk and shortScore >= minScore
+
+if longSignal
+    float anchorLo = recentSslSweep and not na(lastSslSweepLow) ? math.min(lowest5, lastSslSweepLow) : lowest5
+    float rawRisk  = close - (anchorLo - atrVal * slAtrBuf)
+    float clampedR = math.max(math.min(rawRisk, atrVal * 3.5), atrVal * 0.65)
+    posDir        := 1
+    posEntry      := close
+    posInitRisk   := clampedR
+    posSL         := close - clampedR
+    posTP1        := close + clampedR * rr1
+    posTP2        := close + clampedR * rr2
+    tp1Reached    := false
+    beLocked      := false
+    dailyTrades   += 1
+
+    lnEntry := line.new(bar_index, posEntry, bar_index + 3, posEntry, color = color.new(color.white, 20), width = 1)
+    lnSL    := line.new(bar_index, posSL, bar_index + 3, posSL, color = color.new(#FF1744, 10), width = 2)
+    lnTP1   := line.new(bar_index, posTP1, bar_index + 3, posTP1, color = color.new(#00E676, 15), width = 1, style = line.style_dashed)
+    lnTP2   := isDualTarget ? line.new(bar_index, posTP2, bar_index + 3, posTP2, color = color.new(#00C853, 0), width = 2) : na
+
+    string lTxt = "LONG [" + str.tostring(longScore) + "/6]\nSL: " + str.tostring(posSL, format.mintick) + "\nTP1: " + str.tostring(posTP1, format.mintick)
+    label.new(bar_index, low - atrVal * 0.3, text = lTxt, color = color.new(#00C853, 5), textcolor = color.white, style = label.style_label_up, size = size.small)
+    alert("APEX LONG [" + syminfo.ticker + "] Entry: " + str.tostring(posEntry, format.mintick) + " | SL: " + str.tostring(posSL, format.mintick) + " | TP1 (" + str.tostring(rr1, "0.0") + "R): " + str.tostring(posTP1, format.mintick) + " | TP2 (" + str.tostring(rr2, "0.0") + "R): " + str.tostring(posTP2, format.mintick), alert.freq_once_per_bar_close)
+
+if shortSignal
+    float anchorHi = recentBslSweep and not na(lastBslSweepHi) ? math.max(highest5, lastBslSweepHi) : highest5
+    float rawRisk  = (anchorHi + atrVal * slAtrBuf) - close
+    float clampedR = math.max(math.min(rawRisk, atrVal * 3.5), atrVal * 0.65)
+    posDir        := -1
+    posEntry      := close
+    posInitRisk   := clampedR
+    posSL         := close + clampedR
+    posTP1        := close - clampedR * rr1
+    posTP2        := close - clampedR * rr2
+    tp1Reached    := false
+    beLocked      := false
+    dailyTrades   += 1
+
+    lnEntry := line.new(bar_index, posEntry, bar_index + 3, posEntry, color = color.new(color.white, 20), width = 1)
+    lnSL    := line.new(bar_index, posSL, bar_index + 3, posSL, color = color.new(#FF1744, 10), width = 2)
+    lnTP1   := line.new(bar_index, posTP1, bar_index + 3, posTP1, color = color.new(#00E676, 15), width = 1, style = line.style_dashed)
+    lnTP2   := isDualTarget ? line.new(bar_index, posTP2, bar_index + 3, posTP2, color = color.new(#00C853, 0), width = 2) : na
+
+    string sTxt = "SHORT [" + str.tostring(shortScore) + "/6]\nSL: " + str.tostring(posSL, format.mintick) + "\nTP1: " + str.tostring(posTP1, format.mintick)
+    label.new(bar_index, high + atrVal * 0.3, text = sTxt, color = color.new(#D50000, 5), textcolor = color.white, style = label.style_label_down, size = size.small)
+    alert("APEX SHORT [" + syminfo.ticker + "] Entry: " + str.tostring(posEntry, format.mintick) + " | SL: " + str.tostring(posSL, format.mintick) + " | TP1 (" + str.tostring(rr1, "0.0") + "R): " + str.tostring(posTP1, format.mintick) + " | TP2 (" + str.tostring(rr2, "0.0") + "R): " + str.tostring(posTP2, format.mintick), alert.freq_once_per_bar_close)
+
+// ============================================================================
+// PLOTS: EMA STACK, SESSION VWAP, PDH / PDL & KILLZONE SHADING
+// ============================================================================
+plot(showEma ? emaFast : na, "EMA 9 (Momentum)", color = color.new(#00E5FF, 20), linewidth = 1)
+plot(showEma ? emaMid : na, "EMA 21 (Pullback)", color = color.new(#2979FF, 15), linewidth = 2)
+plot(showEma ? emaTrend : na, "EMA 50 (Dow Secondary)", color = color.new(#FF9100, 25), linewidth = 2)
+plot(showMacroEma ? emaMacro : na, "EMA 200 (Institutional Baseline)", color = color.new(#E040FB, 20), linewidth = 2)
+
+pVwap   = plot(showVwap ? vwapVal : na, "Session VWAP", color = color.new(#FFD600, 0), linewidth = 2)
+pVwapUp = plot(showVwap ? vwapUpper : na, "VWAP +σ Band", color = color.new(#FFD600, 65), linewidth = 1)
+pVwapDn = plot(showVwap ? vwapLower : na, "VWAP -σ Band", color = color.new(#FFD600, 65), linewidth = 1)
+fill(pVwapUp, pVwapDn, color = showVwap ? color.new(#FFD600, 93) : na, title = "VWAP Institutional Value Zone")
+
+bgcolor(useKillzones and isIntradayTf and inKillzone ? color.new(#2962FF, 96) : na, title = "Active Institutional Killzone")
+
+// Right-Margin PDH / PDL Institutional Liquidity Reference Lines
+var line  lnPdh  = na
+var line  lnPdl  = na
+var label lblPdh = na
+var label lblPdl = na
+
+if barstate.islast and showLiqLines and not na(pdh) and not na(pdl)
+    line.delete(lnPdh)
+    line.delete(lnPdl)
+    label.delete(lblPdh)
+    label.delete(lblPdl)
+    lnPdh  := line.new(bar_index - 30, pdh, bar_index + 6, pdh, color = color.new(#FF5252, 30), width = 1, style = line.style_dashed)
+    lnPdl  := line.new(bar_index - 30, pdl, bar_index + 6, pdl, color = color.new(#00E676, 30), width = 1, style = line.style_dashed)
+    lblPdh := label.new(bar_index + 6, pdh, text = "PDH (BSL)", color = color.new(#FF5252, 80), textcolor = #FF8A80, style = label.style_label_left, size = size.tiny)
+    lblPdl := label.new(bar_index + 6, pdl, text = "PDL (SSL)", color = color.new(#00E676, 80), textcolor = #69F0AE, style = label.style_label_left, size = size.tiny)
+
+// ============================================================================
+// REAL-TIME INSTITUTIONAL TELEMETRY HUD
+// ============================================================================
+var table hud = table.new(position.top_right, 2, 13, bgcolor = color.new(#0D1117, 8), border_width = 1, border_color = color.new(#30363D, 20))
+
+if barstate.islast and showHud
+    string assetMode = isGold ? "XAUUSD (GOLD DESK)" : (isNifty ? "NIFTY 50 (NSE DESK)" : syminfo.ticker + " (CUSTOM)")
+    string htfTxt    = mtfScore >= 2 ? "STRONG BULLISH" : (mtfScore == 1 ? "BULLISH BIAS" : (mtfScore <= -2 ? "STRONG BEARISH" : (mtfScore == -1 ? "BEARISH BIAS" : "NEUTRAL / TRANSITION")))
+    color  htfCol    = mtfScore > 0 ? #00E676 : (mtfScore < 0 ? #FF5252 : #FFD600)
+    string dowTxt    = dowTrend == 1 ? "MARKUP (HH / HL)" : (dowTrend == -1 ? "MARKDOWN (LH / LL)" : "ACCUM / RANGE")
+    color  dowCol    = dowTrend == 1 ? #00E676 : (dowTrend == -1 ? #FF5252 : #B0BEC5)
+    string vwapTag   = usingProxyVol ? " [NIFTY1! VOL]" : ""
+    string vwapTxt   = (close > vwapVal ? "BUYERS > VWAP" : "SELLERS < VWAP") + vwapTag
+    color  vwapCol   = close > vwapVal ? #00E676 : #FF5252
+
+    int    decided   = winTrades + lossTrades
+    float  winRate   = decided > 0 ? (float(winTrades) / float(decided)) * 100.0 : 0.0
+    string pfTxt     = grossLossR > 0 ? str.tostring(grossWinR / grossLossR, "0.00") : (grossWinR > 0 ? "INF" : "0.00")
+
+    table.cell(hud, 0, 0, "APEX INSTITUTIONAL FLOW", text_color = #FFD600, bgcolor = color.new(#161B22, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 0, assetMode, text_color = color.white, bgcolor = color.new(#161B22, 0), text_size = size.small, text_halign = text.align_right)
+
+    table.cell(hud, 0, 1, "Top-Down (" + htf1Tf + " + " + htf2Tf + ")", text_color = #8B949E, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(hud, 1, 1, htfTxt, text_color = htfCol, text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(hud, 0, 2, "Dow Market Structure", text_color = #8B949E, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(hud, 1, 2, dowTxt, text_color = dowCol, text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(hud, 0, 3, "Session VWAP Control", text_color = #8B949E, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(hud, 1, 3, vwapTxt, text_color = vwapCol, text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(hud, 0, 4, "Killzone Execution Gate", text_color = #8B949E, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(hud, 1, 4, inKillzone ? "ACTIVE WINDOW" : "STANDBY (CHOP FILTER)", text_color = inKillzone ? #00E5FF : #78909C, text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(hud, 0, 5, "Active BSL / SSL Pools", text_color = #8B949E, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(hud, 1, 5, "BSL: " + (na(activeBSL) ? "-" : str.tostring(activeBSL, format.mintick)) + " | SSL: " + (na(activeSSL) ? "-" : str.tostring(activeSSL, format.mintick)), text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(hud, 0, 6, "Confluence Readiness", text_color = #8B949E, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(hud, 1, 6, "L: " + str.tostring(longScore) + "/6  |  S: " + str.tostring(shortScore) + "/6  (Min " + str.tostring(minScore) + ")", text_color = #FFD600, text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(hud, 0, 7, "Closed Signals (W/L/BE)", text_color = #8B949E, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(hud, 1, 7, str.tostring(totalTrades) + " (" + str.tostring(winTrades) + "W / " + str.tostring(lossTrades) + "L / " + str.tostring(beTrades) + "BE)", text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(hud, 0, 8, "Win Rate (Excl. BE)", text_color = #8B949E, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(hud, 1, 8, str.tostring(winRate, "0.0") + "%", text_color = winRate >= 50.0 ? #00E676 : #FFAB40, text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(hud, 0, 9, "Net R / Profit Factor", text_color = #8B949E, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(hud, 1, 9, (cumR >= 0 ? "+" : "") + str.tostring(cumR, "0.00") + "R  |  PF: " + pfTxt, text_color = cumR >= 0 ? #00E676 : #FF5252, text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(hud, 0, 10, "Max Drawdown / Circuit", text_color = #8B949E, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(hud, 1, 10, "-" + str.tostring(maxDdR, "0.00") + "R  |  " + (circuitLocked ? "LOCKED TODAY" : "ARMED"), text_color = circuitLocked ? #FF5252 : #69F0AE, text_size = size.tiny, text_halign = text.align_right)
+
+// ============================================================================
+// WEBHOOK & POPUP ALERT CONDITIONS
+// ============================================================================
+alertcondition(longSignal, "Apex Institutional LONG", "Apex Flow: Confirmed Institutional LONG Signal")
+alertcondition(shortSignal, "Apex Institutional SHORT", "Apex Flow: Confirmed Institutional SHORT Signal")
+alertcondition(sslSweepNow, "Bullish SSL Liquidity Sweep", "Apex Flow: Sell-Side Liquidity (SSL) Swept & Reclaimed")
+alertcondition(bslSweepNow, "Bearish BSL Liquidity Sweep", "Apex Flow: Buy-Side Liquidity (BSL) Swept & Rejected")
