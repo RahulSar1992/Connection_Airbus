@@ -1,0 +1,602 @@
+//@version=6
+indicator("APEX 9/21 VWAP — Institutional Confluence Suite", shorttitle="APEX 9/21 VWAP", overlay=true, max_labels_count=500, max_lines_count=500, max_boxes_count=500)
+
+// ============================================================================
+// 1. SUITE CONFIGURATION & INPUTS
+// ============================================================================
+grpCore = "⚙ 01 · Core Moving Averages & VWAP"
+emaFastLen  = input.int(9, "Fast Momentum EMA", minval=1, group=grpCore, tooltip="Short-term momentum guide used to time entries and early trend shifts.")
+emaSlowLen  = input.int(21, "Slow Trend Floor EMA", minval=1, group=grpCore, tooltip="Primary intraday trend floor and trailing runner invalidation line.")
+vwapSource  = input.source(hlc3, "Session VWAP Source", group=grpCore, tooltip="Price source used to compute the intraday volume-weighted average price.")
+atrLen      = input.int(14, "Volatility Normalization (ATR)", minval=5, group=grpCore, tooltip="ATR lookback used to normalize stops, VWAP buffers, and squeeze thresholds across any asset.")
+
+grpGate = "🎯 02 · Confluence Engine & A+ Suite"
+tradeDirMode    = input.string("Both", "Execution Direction", options=["Both", "Long Only", "Short Only"], group=grpGate, tooltip="Filter signals to both directions, Long setups only, or Short setups only.")
+onlyAPlus       = input.bool(false, "Strict Mode: Only Trade A+ Setups", group=grpGate, tooltip="When enabled, suppresses standard setups and enters only when the A+ confirmation threshold is met.")
+aPlusMinScore   = input.int(4, "A+ Confirmation Threshold (of 5)", minval=3, maxval=5, group=grpGate, tooltip="Minimum number of institutional A+ checks required to earn the A+ badge.")
+armBarsMax      = input.int(5, "Multi-Bar Armed Window", minval=1, maxval=12, group=grpGate, tooltip="Number of bars a catalyst stays armed while waiting for structure breakout confirmation.")
+structLookback  = input.int(8, "Structure Swing Lookback", minval=3, maxval=20, group=grpGate, tooltip="Lookback window defining the local swing high/low that must be broken on entry.")
+minVwapBufAtr   = input.float(0.15, "Min VWAP Displacement (ATR)", minval=0.0, step=0.05, group=grpGate, tooltip="Minimum distance beyond VWAP required to filter out flat-VWAP chop.")
+maxVwapDistAtr  = input.float(2.6, "Max VWAP Extension Cap (ATR)", minval=1.0, step=0.1, group=grpGate, tooltip="Prevents chasing late signals when price is already overextended from VWAP.")
+squeezeAtrMult  = input.float(0.40, "9/21 Compression Threshold (ATR)", minval=0.05, step=0.05, group=grpGate, tooltip="Maximum 9/21 EMA spread recognized as a pre-breakout coil/squeeze.")
+volLen          = input.int(20, "Volume Baseline Length", minval=5, group=grpGate)
+volMult         = input.float(1.05, "2-Bar Peak Volume Multiplier", minval=0.5, step=0.05, group=grpGate)
+minBodyRatio    = input.float(0.40, "Min Breakout Candle Body Ratio", minval=0.1, maxval=0.9, step=0.05, group=grpGate)
+
+grpRisk = "🛡 03 · Risk Sizing & Runner Engine"
+minStopAtr      = input.float(1.0, "Min Structural Stop (ATR)", minval=0.5, step=0.1, group=grpRisk)
+maxStopAtr      = input.float(2.2, "Max Structural Stop (ATR)", minval=1.0, step=0.1, group=grpRisk)
+tp1RR           = input.float(1.35, "Target 1 Scale-Out (R:R)", minval=0.8, step=0.05, group=grpRisk, tooltip="First profit-taking milestone that locks in base hits and moves runner stop above breakeven.")
+tp2RR           = input.float(3.0, "Target 2 Full Runner (R:R)", minval=1.5, step=0.25, group=grpRisk, tooltip="Final measured-move objective for the remaining runner position.")
+scaleOutPct     = input.int(60, "Target 1 Partial Close (%)", minval=20, maxval=80, step=10, group=grpRisk)
+trail21AfterTP1 = input.bool(true, "Trail Runner Behind 21 EMA After TP1", group=grpRisk)
+exitOn21Double  = input.bool(true, "Exit on 2 Consecutive Closes Past 21 EMA", group=grpRisk)
+
+grpSess = "🕒 04 · Intraday Session Schedule"
+useSessionWindow = input.bool(false, "Restrict Entries to Session Window", group=grpSess)
+entrySession     = input.session("0935-1515", "Active Entry Window", group=grpSess)
+flattenEod       = input.bool(false, "Flatten Open Positions Before Close", group=grpSess)
+eodSession       = input.session("1545-1600", "End-of-Day Flatten Window", group=grpSess)
+
+grpVis = "🎨 05 · Visual Styling & Telemetry HUD"
+showGlow         = input.bool(true, "Enable Subtle EMA & VWAP Glow Aura", group=grpVis)
+showBarTint      = input.bool(true, "Subtle Regime Candlestick Tinting", group=grpVis)
+showPosBoxes     = input.bool(true, "Show Long/Short Position Zones", group=grpVis)
+keepHistoryBoxes = input.bool(true, "Retain Historical Position Zones", group=grpVis)
+showTradeMarks   = input.bool(true, "Show Clean Entry / Exit Pills & Connectors", group=grpVis)
+showPartialMarks = input.bool(true, "Show Partial TP1 Scale-Out Pills", group=grpVis)
+showActiveLevels = input.bool(true, "Show Active SL / TP1 / TP2 Price Pills", group=grpVis)
+showHud          = input.bool(true, "Show Top-Right Telemetry HUD", group=grpVis)
+hudSizeOpt       = input.string("Small", "Telemetry HUD Text Size", options=["Small", "Normal", "Tiny"], group=grpVis)
+
+// ============================================================================
+// 2. THEME PALETTE (OBSIDIAN, MINT, ROSE, SKY & CHAMPAGNE)
+// ============================================================================
+color CLR_BG_DARK     = color.new(#0B0F19, 8)
+color CLR_BG_ROW_ALT  = color.new(#0F1623, 8)
+color CLR_BG_HEADER   = color.new(#131C2E, 4)
+color CLR_BORDER      = color.new(#263248, 25)
+
+color CLR_TEXT_MAIN   = #F8FAFC
+color CLR_TEXT_MUTED  = #94A3B8
+color CLR_TEXT_DIM    = #64748B
+
+color CLR_MINT        = #10B981
+color CLR_MINT_BRIGHT = #34D399
+color CLR_TEAL_BADGE  = #0D9488
+
+color CLR_ROSE        = #F43F5E
+color CLR_ROSE_BRIGHT = #FB7185
+color CLR_PLUM_BADGE  = #9333EA
+
+color CLR_SKY         = #38BDF8
+color CLR_VIOLET      = #A78BFA
+color CLR_AMBER       = #F59E0B
+color CLR_GOLD        = #FBBF24
+
+string hudTxtSize = hudSizeOpt == "Normal" ? size.normal : hudSizeOpt == "Tiny" ? size.tiny : size.small
+
+// ============================================================================
+// 3. CORE SERIES & STRUCTURE LEVELS (UNCHANGED LOGIC)
+// ============================================================================
+float ema9    = ta.ema(close, emaFastLen)
+float ema21   = ta.ema(close, emaSlowLen)
+float vwapVal = ta.vwap(vwapSource)
+float atrVal  = math.max(ta.atr(atrLen), syminfo.mintick)
+float volSma  = ta.sma(volume, volLen)
+
+float swingHigh = ta.highest(high, structLookback)[1]
+float swingLow  = ta.lowest(low, structLookback)[1]
+
+// ============================================================================
+// 4. STATEFUL ARMED CONFLUENCE & 5-POINT A+ CONFIRMATION (UNCHANGED LOGIC)
+// ============================================================================
+float emaSpread     = math.abs(ema9 - ema21)
+float prevEmaSpread = math.abs(ema9[1] - ema21[1])
+bool  emaExpanding  = emaSpread >= prevEmaSpread * 0.95
+bool  recentSqueeze = ta.lowest(emaSpread, 5)[1] <= atrVal * squeezeAtrMult
+
+bool bullCatalyst = ta.crossover(ema9, ema21) or ta.crossover(ema9, vwapVal) or ta.crossover(close, vwapVal) or (recentSqueeze and close > ema9 and close[1] <= ema9[1])
+bool bearCatalyst = ta.crossunder(ema9, ema21) or ta.crossunder(ema9, vwapVal) or ta.crossunder(close, vwapVal) or (recentSqueeze and close < ema9 and close[1] >= ema9[1])
+
+var int bullArmAge = 999
+var int bearArmAge = 999
+
+if bullCatalyst
+    bullArmAge := 0
+    bearArmAge := 999
+else
+    bullArmAge += 1
+
+if bearCatalyst
+    bearArmAge := 0
+    bullArmAge := 999
+else
+    bearArmAge += 1
+
+if close < vwapVal
+    bullArmAge := 999
+if close > vwapVal
+    bearArmAge := 999
+
+bool isBullArmed = bullArmAge <= armBarsMax
+bool isBearArmed = bearArmAge <= armBarsMax
+
+float vwapDistAtr   = math.abs(close - vwapVal) / atrVal
+bool  validVwapDist = vwapDistAtr >= minVwapBufAtr and vwapDistAtr <= maxVwapDistAtr
+bool  bullAligned   = close > vwapVal and close > ema9 and ema9 > ema21 and emaExpanding
+bool  bearAligned   = close < vwapVal and close < ema9 and ema9 < ema21 and emaExpanding
+
+float barRange   = math.max(high - low, syminfo.mintick)
+float bodyRatio  = math.abs(close - open) / barRange
+bool  hasVolume  = not na(volume) and volume > 0
+float peakVol2   = math.max(volume, nz(volume[1], volume))
+bool  volConfirm = hasVolume ? (peakVol2 >= volSma * volMult) : true
+
+bool bullBreak = close > open and bodyRatio >= minBodyRatio and close > swingHigh
+bool bearBreak = close < open and bodyRatio >= minBodyRatio and close < swingLow
+
+// 5-Point A+ Setup Confirmation Checks
+bool aPlus1_vwapBull = (vwapVal - vwapVal[5]) >= atrVal * 0.02
+bool aPlus1_vwapBear = (vwapVal[5] - vwapVal) >= atrVal * 0.02
+bool aPlus2_ribbon   = emaSpread > prevEmaSpread
+bool aPlus3_barBull  = bodyRatio >= 0.55 and (high - close) <= barRange * 0.25
+bool aPlus3_barBear  = bodyRatio >= 0.55 and (close - low) <= barRange * 0.25
+bool aPlus4_volSurge = hasVolume ? (volume >= volSma * 1.35) : true
+bool aPlus5_valueLoc = vwapDistAtr <= 1.65
+
+int  aPlusLongScore  = (aPlus1_vwapBull ? 1 : 0) + (aPlus2_ribbon ? 1 : 0) + (aPlus3_barBull ? 1 : 0) + (aPlus4_volSurge ? 1 : 0) + (aPlus5_valueLoc ? 1 : 0)
+int  aPlusShortScore = (aPlus1_vwapBear ? 1 : 0) + (aPlus2_ribbon ? 1 : 0) + (aPlus3_barBear ? 1 : 0) + (aPlus4_volSurge ? 1 : 0) + (aPlus5_valueLoc ? 1 : 0)
+
+bool isAPlusLong  = aPlusLongScore >= aPlusMinScore
+bool isAPlusShort = aPlusShortScore >= aPlusMinScore
+
+bool allowLong   = tradeDirMode == "Both" or tradeDirMode == "Long Only"
+bool allowShort  = tradeDirMode == "Both" or tradeDirMode == "Short Only"
+bool inEntryTime = not useSessionWindow or not na(time(timeframe.period, entrySession))
+bool inEodTime   = flattenEod and not na(time(timeframe.period, eodSession))
+
+bool longConfluence  = allowLong and inEntryTime and not inEodTime and isBullArmed and bullAligned and validVwapDist and bullBreak and volConfirm and (not onlyAPlus or isAPlusLong)
+bool shortConfluence = allowShort and inEntryTime and not inEodTime and isBearArmed and bearAligned and validVwapDist and bearBreak and volConfirm and (not onlyAPlus or isAPlusShort)
+
+// ============================================================================
+// 5. VIRTUAL POSITION ENGINE, BOX RENDERING & R-MULTIPLE STATS
+// ============================================================================
+var int   posDir        = 0
+var bool  activeIsAPlus = false
+var int   entryBar      = na
+var float entryPrice    = na
+var float initialSL     = na
+var float runnerStop    = na
+var float activeRisk    = na
+var float tp1Price      = na
+var float tp2Price      = na
+var bool  tp1Hit        = false
+var float remWeight     = 1.0
+var float accumR        = 0.0
+
+var box   activeRewardBox = na
+var box   activeRiskBox   = na
+
+var int   totalTrades  = 0
+var int   winTrades    = 0
+var int   lossTrades   = 0
+var float netR         = 0.0
+var float grossProfitR = 0.0
+var float grossLossR   = 0.0
+
+var int   longTotal    = 0
+var int   longWins     = 0
+var float longNetR     = 0.0
+var int   shortTotal   = 0
+var int   shortWins    = 0
+var float shortNetR    = 0.0
+
+var int   aPlusTotal   = 0
+var int   aPlusWins    = 0
+var float aPlusNetR    = 0.0
+
+bool wasFlatAtStart  = posDir == 0
+bool tp1AlertFired   = false
+bool exitAlertFired  = false
+bool longAlertFired  = false
+bool shortAlertFired = false
+bool aPlusLongFired  = false
+bool aPlusShortFired = false
+
+float pad = atrVal * 0.38
+float w1  = scaleOutPct / 100.0
+float w2  = 1.0 - w1
+
+bool   closeTradeNow = false
+float  finalExitPx   = close
+string finalTag      = ""
+
+bool twoClosesBelow21 = close < ema21 and close[1] < ema21[1] and close < open
+bool twoClosesAbove21 = close > ema21 and close[1] > ema21[1] and close > open
+
+// --- Manage Open Long Position ---
+if posDir == 1 and bar_index > entryBar
+    if inEodTime
+        accumR        += ((close - entryPrice) / activeRisk) * remWeight
+        finalExitPx   := close
+        finalTag      := "EOD"
+        closeTradeNow := true
+    else if not tp1Hit
+        if low <= initialSL
+            accumR        := -1.0
+            finalExitPx   := initialSL
+            finalTag      := "SL"
+            closeTradeNow := true
+        else if high >= tp2Price
+            accumR        := (tp1RR * w1) + (tp2RR * w2)
+            finalExitPx   := tp2Price
+            finalTag      := "TP2"
+            closeTradeNow := true
+        else if high >= tp1Price
+            tp1Hit        := true
+            tp1AlertFired := true
+            float leg1R   = tp1RR * w1
+            accumR        += leg1R
+            remWeight     := w2
+            float beLock  = entryPrice + (activeRisk * 0.10)
+            runnerStop    := trail21AfterTP1 ? math.max(beLock, math.min(ema21 - atrVal * 0.35, close - syminfo.mintick)) : beLock
+
+            if showTradeMarks and showPartialMarks
+                label.new(x=bar_index, y=high + pad, text="TP1 · +" + str.tostring(leg1R, "0.00") + "R", style=label.style_label_down, color=color.new(CLR_TEAL_BADGE, 15), textcolor=CLR_TEXT_MAIN, size=size.tiny)
+        else if exitOn21Double and twoClosesBelow21
+            accumR        := (close - entryPrice) / activeRisk
+            finalExitPx   := close
+            finalTag      := "21-EMA"
+            closeTradeNow := true
+    else
+        if low <= runnerStop
+            accumR        += ((runnerStop - entryPrice) / activeRisk) * remWeight
+            finalExitPx   := runnerStop
+            finalTag      := "TRAIL"
+            closeTradeNow := true
+        else if high >= tp2Price
+            accumR        += tp2RR * remWeight
+            finalExitPx   := tp2Price
+            finalTag      := "TP2"
+            closeTradeNow := true
+        else
+            float beLock = entryPrice + (activeRisk * 0.10)
+            runnerStop   := trail21AfterTP1 ? math.max(runnerStop, math.max(beLock, math.min(ema21 - atrVal * 0.35, close - syminfo.mintick))) : beLock
+            if exitOn21Double and twoClosesBelow21
+                accumR        += ((close - entryPrice) / activeRisk) * remWeight
+                finalExitPx   := close
+                finalTag      := "21-EMA"
+                closeTradeNow := true
+
+// --- Manage Open Short Position ---
+if posDir == -1 and bar_index > entryBar
+    if inEodTime
+        accumR        += ((entryPrice - close) / activeRisk) * remWeight
+        finalExitPx   := close
+        finalTag      := "EOD"
+        closeTradeNow := true
+    else if not tp1Hit
+        if high >= initialSL
+            accumR        := -1.0
+            finalExitPx   := initialSL
+            finalTag      := "SL"
+            closeTradeNow := true
+        else if low <= tp2Price
+            accumR        := (tp1RR * w1) + (tp2RR * w2)
+            finalExitPx   := tp2Price
+            finalTag      := "TP2"
+            closeTradeNow := true
+        else if low <= tp1Price
+            tp1Hit        := true
+            tp1AlertFired := true
+            float leg1R   = tp1RR * w1
+            accumR        += leg1R
+            remWeight     := w2
+            float beLock  = entryPrice - (activeRisk * 0.10)
+            runnerStop    := trail21AfterTP1 ? math.min(beLock, math.max(ema21 + atrVal * 0.35, close + syminfo.mintick)) : beLock
+
+            if showTradeMarks and showPartialMarks
+                label.new(x=bar_index, y=low - pad, text="TP1 · +" + str.tostring(leg1R, "0.00") + "R", style=label.style_label_up, color=color.new(CLR_TEAL_BADGE, 15), textcolor=CLR_TEXT_MAIN, size=size.tiny)
+        else if exitOn21Double and twoClosesAbove21
+            accumR        := (entryPrice - close) / activeRisk
+            finalExitPx   := close
+            finalTag      := "21-EMA"
+            closeTradeNow := true
+    else
+        if high >= runnerStop
+            accumR        += ((entryPrice - runnerStop) / activeRisk) * remWeight
+            finalExitPx   := runnerStop
+            finalTag      := "TRAIL"
+            closeTradeNow := true
+        else if low <= tp2Price
+            accumR        += tp2RR * remWeight
+            finalExitPx   := tp2Price
+            finalTag      := "TP2"
+            closeTradeNow := true
+        else
+            float beLock = entryPrice - (activeRisk * 0.10)
+            runnerStop   := trail21AfterTP1 ? math.min(runnerStop, math.min(beLock, math.max(ema21 + atrVal * 0.35, close + syminfo.mintick))) : beLock
+            if exitOn21Double and twoClosesAbove21
+                accumR        += ((entryPrice - close) / activeRisk) * remWeight
+                finalExitPx   := close
+                finalTag      := "21-EMA"
+                closeTradeNow := true
+
+// --- Finalize Trade Exit, Update Stats & Close Position Boxes ---
+if closeTradeNow
+    bool wasLong   = posDir == 1
+    bool isWin     = accumR > 0
+    exitAlertFired := true
+    totalTrades    += 1
+    netR           += accumR
+
+    if isWin
+        winTrades    += 1
+        grossProfitR += accumR
+    else
+        lossTrades   += 1
+        grossLossR   += accumR
+
+    if wasLong
+        longTotal += 1
+        longNetR  += accumR
+        if isWin
+            longWins += 1
+    else
+        shortTotal += 1
+        shortNetR  += accumR
+        if isWin
+            shortWins += 1
+
+    if activeIsAPlus
+        aPlusTotal += 1
+        aPlusNetR  += accumR
+        if isWin
+            aPlusWins += 1
+
+    if showTradeMarks
+        string signStr = accumR >= 0 ? "+" : ""
+        string exitTxt = finalTag + " · " + signStr + str.tostring(accumR, "0.00") + "R"
+        color  exitClr = isWin ? color.new(#059669, 10) : accumR < 0 ? color.new(#E11D48, 10) : color.new(#475569, 12)
+        float  yAnchor = wasLong ? high + pad : low - pad
+
+        label.new(x=bar_index, y=yAnchor, text=exitTxt, style=wasLong ? label.style_label_down : label.style_label_up, color=exitClr, textcolor=CLR_TEXT_MAIN, size=size.tiny)
+        line.new(x1=entryBar, y1=entryPrice, x2=bar_index, y2=finalExitPx, color=accumR >= 0 ? color.new(CLR_MINT_BRIGHT, 30) : color.new(CLR_ROSE_BRIGHT, 30), style=line.style_dotted, width=1)
+
+    if not na(activeRewardBox)
+        if keepHistoryBoxes
+            box.set_right(activeRewardBox, bar_index)
+            box.set_right(activeRiskBox, bar_index)
+        else
+            box.delete(activeRewardBox)
+            box.delete(activeRiskBox)
+        activeRewardBox := na
+        activeRiskBox   := na
+
+    posDir        := 0
+    activeIsAPlus := false
+    tp1Hit        := false
+    remWeight     := 1.0
+    accumR        := 0.0
+    entryBar      := na
+    entryPrice    := na
+    initialSL     := na
+    runnerStop    := na
+    activeRisk    := na
+    tp1Price      := na
+    tp2Price      := na
+
+// ============================================================================
+// 6. NEW LONG & SHORT POSITION ENTRIES (WHEN FLAT)
+// ============================================================================
+if wasFlatAtStart and posDir == 0 and longConfluence
+    float structStop = math.min(swingLow, ema21 - atrVal * 0.40)
+    float riskDist   = math.min(math.max(close - structStop, atrVal * minStopAtr), atrVal * maxStopAtr)
+
+    posDir         := 1
+    activeIsAPlus  := isAPlusLong
+    bullArmAge     := 999
+    entryBar       := bar_index
+    entryPrice     := close
+    activeRisk     := riskDist
+    initialSL      := close - riskDist
+    runnerStop     := initialSL
+    tp1Price       := close + (riskDist * tp1RR)
+    tp2Price       := close + (riskDist * tp2RR)
+    tp1Hit         := false
+    remWeight      := 1.0
+    accumR         := 0.0
+    longAlertFired := true
+    aPlusLongFired := isAPlusLong
+
+    if showTradeMarks
+        string lblTxt = isAPlusLong ? "✦ LONG · A+" : "▲ LONG"
+        color  lblClr = isAPlusLong ? color.new(CLR_TEAL_BADGE, 5) : color.new(#059669, 10)
+        label.new(x=bar_index, y=low - pad, text=lblTxt, style=label.style_label_up, color=lblClr, textcolor=CLR_TEXT_MAIN, size=size.tiny)
+
+    if showPosBoxes
+        activeRewardBox := box.new(left=bar_index, top=tp2Price, right=bar_index + 4, bottom=entryPrice, border_color=color.new(CLR_MINT, 62), border_width=1, bgcolor=color.new(CLR_MINT, 91))
+        activeRiskBox   := box.new(left=bar_index, top=entryPrice, right=bar_index + 4, bottom=initialSL, border_color=color.new(CLR_ROSE, 62), border_width=1, bgcolor=color.new(CLR_ROSE, 91))
+
+if wasFlatAtStart and posDir == 0 and shortConfluence
+    float structStop = math.max(swingHigh, ema21 + atrVal * 0.40)
+    float riskDist   = math.min(math.max(structStop - close, atrVal * minStopAtr), atrVal * maxStopAtr)
+
+    posDir          := -1
+    activeIsAPlus   := isAPlusShort
+    bearArmAge      := 999
+    entryBar        := bar_index
+    entryPrice      := close
+    activeRisk      := riskDist
+    initialSL       := close + riskDist
+    runnerStop      := initialSL
+    tp1Price        := close - (riskDist * tp1RR)
+    tp2Price        := close - (riskDist * tp2RR)
+    tp1Hit          := false
+    remWeight       := 1.0
+    accumR          := 0.0
+    shortAlertFired := true
+    aPlusShortFired := isAPlusShort
+
+    if showTradeMarks
+        string lblTxt = isAPlusShort ? "✦ SHORT · A+" : "▼ SHORT"
+        color  lblClr = isAPlusShort ? color.new(CLR_PLUM_BADGE, 8) : color.new(#E11D48, 10)
+        label.new(x=bar_index, y=high + pad, text=lblTxt, style=label.style_label_down, color=lblClr, textcolor=CLR_TEXT_MAIN, size=size.tiny)
+
+    if showPosBoxes
+        activeRewardBox := box.new(left=bar_index, top=entryPrice, right=bar_index + 4, bottom=tp2Price, border_color=color.new(CLR_MINT, 62), border_width=1, bgcolor=color.new(CLR_MINT, 91))
+        activeRiskBox   := box.new(left=bar_index, top=initialSL, right=bar_index + 4, bottom=entryPrice, border_color=color.new(CLR_ROSE, 62), border_width=1, bgcolor=color.new(CLR_ROSE, 91))
+
+if posDir != 0 and not na(activeRewardBox)
+    box.set_right(activeRewardBox, bar_index + 3)
+    box.set_right(activeRiskBox, bar_index + 3)
+
+// ============================================================================
+// 7. PREMIUM ON-CHART VISUALS, AURA GLOW & ACTIVE PRICE PILLS
+// ============================================================================
+// Subtle Candlestick Regime Tinting
+bool isBullBar = close >= open
+color barTint = bullAligned ? (isBullBar ? color.new(CLR_MINT_BRIGHT, 12) : color.new(CLR_TEAL_BADGE, 28)) :
+                 bearAligned ? (isBullBar ? color.new(#9F1239, 28) : color.new(CLR_ROSE_BRIGHT, 12)) :
+                 (isBullBar ? color.new(#26A69A, 38) : color.new(#EF5350, 38))
+barcolor(showBarTint ? barTint : na)
+
+// Core Lines + Outer Soft-Glow Auras
+p9      = plot(ema9, "9 EMA (Momentum)", color=CLR_SKY, linewidth=2)
+p21     = plot(ema21, "21 EMA (Trend Floor)", color=CLR_VIOLET, linewidth=2)
+pVwap   = plot(vwapVal, "Session VWAP", color=CLR_AMBER, linewidth=2)
+
+plot(showGlow ? ema9 : na, "9 EMA Aura", color=color.new(CLR_SKY, 84), linewidth=5, editable=false)
+plot(showGlow ? ema21 : na, "21 EMA Aura", color=color.new(CLR_VIOLET, 85), linewidth=5, editable=false)
+plot(showGlow ? vwapVal : na, "VWAP Aura", color=color.new(CLR_AMBER, 86), linewidth=5, editable=false)
+
+color ribbonClr = bullAligned ? color.new(CLR_MINT, 88) : bearAligned ? color.new(CLR_ROSE, 88) : color.new(CLR_TEXT_DIM, 94)
+fill(p9, p21, color=ribbonClr, title="9/21 Confluence Ribbon")
+
+// Active Position Horizontal Lines & Right-Edge Price Pills
+var line  lnEntry = na
+var line  lnSL    = na
+var line  lnTP1   = na
+var line  lnTP2   = na
+var label lblSL   = na
+var label lblTP1  = na
+var label lblTP2  = na
+
+if showActiveLevels
+    if posDir != 0
+        float dispSL = tp1Hit ? runnerStop : initialSL
+        int   xRight = bar_index + 6
+        if na(lnEntry)
+            lnEntry := line.new(bar_index, entryPrice, xRight, entryPrice, color=color.new(CLR_TEXT_MAIN, 45), style=line.style_dotted, width=1)
+            lnSL    := line.new(bar_index, dispSL, xRight, dispSL, color=color.new(CLR_ROSE_BRIGHT, 15), style=line.style_dashed, width=1)
+            lnTP1   := line.new(bar_index, tp1Price, xRight, tp1Price, color=color.new(CLR_MINT_BRIGHT, 30), style=line.style_dashed, width=1)
+            lnTP2   := line.new(bar_index, tp2Price, xRight, tp2Price, color=color.new(CLR_MINT, 5), style=line.style_solid, width=1)
+
+            lblSL   := label.new(xRight, dispSL, (tp1Hit ? "TRAIL " : "SL ") + str.tostring(dispSL, format.mintick), style=label.style_label_left, color=color.new(#BE123C, 15), textcolor=CLR_TEXT_MAIN, size=size.tiny)
+            lblTP1  := label.new(xRight, tp1Price, "TP1 " + str.tostring(tp1Price, format.mintick), style=label.style_label_left, color=color.new(#0F766E, 20), textcolor=CLR_TEXT_MAIN, size=size.tiny)
+            lblTP2  := label.new(xRight, tp2Price, "TP2 " + str.tostring(tp2Price, format.mintick), style=label.style_label_left, color=color.new(#047857, 10), textcolor=CLR_TEXT_MAIN, size=size.tiny)
+        else
+            line.set_xy1(lnEntry, bar_index - 1, entryPrice)
+            line.set_xy2(lnEntry, xRight, entryPrice)
+            line.set_xy1(lnSL, bar_index - 1, dispSL)
+            line.set_xy2(lnSL, xRight, dispSL)
+            line.set_xy1(lnTP1, bar_index - 1, tp1Price)
+            line.set_xy2(lnTP1, xRight, tp1Price)
+            line.set_xy1(lnTP2, bar_index - 1, tp2Price)
+            line.set_xy2(lnTP2, xRight, tp2Price)
+
+            label.set_xy(lblSL, xRight, dispSL)
+            label.set_text(lblSL, (tp1Hit ? "TRAIL " : "SL ") + str.tostring(dispSL, format.mintick))
+            label.set_xy(lblTP1, xRight, tp1Price)
+            label.set_xy(lblTP2, xRight, tp2Price)
+    else
+        line.delete(lnEntry)
+        line.delete(lnSL)
+        line.delete(lnTP1)
+        line.delete(lnTP2)
+        label.delete(lblSL)
+        label.delete(lblTP1)
+        label.delete(lblTP2)
+        lnEntry := na
+
+// ============================================================================
+// 8. GLASSMORPHIC TELEMETRY HUD (TOP-RIGHT)
+// ============================================================================
+var table hud = table.new(position.top_right, 2, 10, bgcolor=CLR_BG_DARK, border_color=CLR_BORDER, border_width=1, frame_color=CLR_BORDER, frame_width=1)
+
+if showHud and barstate.islast
+    // Header Bar
+    table.cell(hud, 0, 0, "◈ APEX 9/21 · VWAP", text_color=CLR_TEXT_MAIN, bgcolor=CLR_BG_HEADER, text_size=hudTxtSize, text_halign=text.align_left)
+    table.cell(hud, 1, 0, syminfo.ticker + " · " + timeframe.period, text_color=CLR_SKY, bgcolor=CLR_BG_HEADER, text_size=hudTxtSize, text_halign=text.align_right)
+
+    // Row 1: Net R
+    string netRStr = (netR >= 0 ? "+" : "") + str.tostring(netR, "0.00") + " R"
+    color  netRClr = netR > 0 ? CLR_MINT_BRIGHT : netR < 0 ? CLR_ROSE_BRIGHT : CLR_TEXT_MUTED
+    table.cell(hud, 0, 1, "NET RETURN", text_color=CLR_TEXT_MUTED, bgcolor=CLR_BG_DARK, text_size=hudTxtSize, text_halign=text.align_left)
+    table.cell(hud, 1, 1, netRStr, text_color=netRClr, bgcolor=CLR_BG_DARK, text_size=hudTxtSize, text_halign=text.align_right)
+
+    // Row 2: Gross Profit / Loss R
+    string plRStr = "+" + str.tostring(grossProfitR, "0.00") + " R  /  " + str.tostring(grossLossR, "0.00") + " R"
+    table.cell(hud, 0, 2, "GROSS P / L", text_color=CLR_TEXT_MUTED, bgcolor=CLR_BG_ROW_ALT, text_size=hudTxtSize, text_halign=text.align_left)
+    table.cell(hud, 1, 2, plRStr, text_color=CLR_TEXT_MAIN, bgcolor=CLR_BG_ROW_ALT, text_size=hudTxtSize, text_halign=text.align_right)
+
+    // Row 3: Win Rate
+    float  winRate    = totalTrades > 0 ? (float(winTrades) / totalTrades) * 100.0 : 0.0
+    string winRateStr = str.tostring(winRate, "0.0") + "%  ·  " + str.tostring(winTrades) + "W / " + str.tostring(lossTrades) + "L"
+    color  winRateClr = winRate >= 50.0 ? CLR_MINT_BRIGHT : totalTrades == 0 ? CLR_TEXT_MUTED : CLR_GOLD
+    table.cell(hud, 0, 3, "WIN RATE", text_color=CLR_TEXT_MUTED, bgcolor=CLR_BG_DARK, text_size=hudTxtSize, text_halign=text.align_left)
+    table.cell(hud, 1, 3, winRateStr, text_color=winRateClr, bgcolor=CLR_BG_DARK, text_size=hudTxtSize, text_halign=text.align_right)
+
+    // Row 4: Expectancy & Profit Factor
+    float  expectR  = totalTrades > 0 ? netR / totalTrades : 0.0
+    string pfStr    = math.abs(grossLossR) > 0 ? str.tostring(grossProfitR / math.abs(grossLossR), "0.00") : (grossProfitR > 0 ? "∞" : "0.00")
+    string expPfStr = (expectR >= 0 ? "+" : "") + str.tostring(expectR, "0.00") + " R  ·  PF " + pfStr
+    color  expClr   = expectR > 0 ? CLR_MINT_BRIGHT : expectR < 0 ? CLR_ROSE_BRIGHT : CLR_TEXT_MUTED
+    table.cell(hud, 0, 4, "EXPECTANCY · PF", text_color=CLR_TEXT_MUTED, bgcolor=CLR_BG_ROW_ALT, text_size=hudTxtSize, text_halign=text.align_left)
+    table.cell(hud, 1, 4, expPfStr, text_color=expClr, bgcolor=CLR_BG_ROW_ALT, text_size=hudTxtSize, text_halign=text.align_right)
+
+    // Row 5: Long vs Short R Breakdown
+    string lsStr = "L " + (longNetR >= 0 ? "+" : "") + str.tostring(longNetR, "0.0") + "R  ·  S " + (shortNetR >= 0 ? "+" : "") + str.tostring(shortNetR, "0.0") + "R"
+    table.cell(hud, 0, 5, "DIRECTION SPLIT", text_color=CLR_TEXT_MUTED, bgcolor=CLR_BG_DARK, text_size=hudTxtSize, text_halign=text.align_left)
+    table.cell(hud, 1, 5, lsStr, text_color=CLR_TEXT_MAIN, bgcolor=CLR_BG_DARK, text_size=hudTxtSize, text_halign=text.align_right)
+
+    // Row 6: A+ Confirmed Performance
+    float  aPlusWR  = aPlusTotal > 0 ? (float(aPlusWins) / aPlusTotal) * 100.0 : 0.0
+    string aPlusStr = (aPlusNetR >= 0 ? "+" : "") + str.tostring(aPlusNetR, "0.00") + "R  ·  " + str.tostring(aPlusWR, "0") + "% (" + str.tostring(aPlusTotal) + ")"
+    color  aPlusClr = aPlusNetR > 0 ? #2DD4BF : aPlusNetR < 0 ? CLR_ROSE_BRIGHT : CLR_TEXT_MUTED
+    table.cell(hud, 0, 6, "✦ A+ SUITE STATS", text_color=CLR_GOLD, bgcolor=CLR_BG_ROW_ALT, text_size=hudTxtSize, text_halign=text.align_left)
+    table.cell(hud, 1, 6, aPlusStr, text_color=aPlusClr, bgcolor=CLR_BG_ROW_ALT, text_size=hudTxtSize, text_halign=text.align_right)
+
+    // Row 7: Visual 5-Dot A+ Confluence Meter
+    int    liveScore = bullAligned ? aPlusLongScore : bearAligned ? aPlusShortScore : math.max(aPlusLongScore, aPlusShortScore)
+    bool   liveAPlus = (bullAligned and isAPlusLong) or (bearAligned and isAPlusShort)
+    string dotsMeter = liveScore == 5 ? "●●●●●" : liveScore == 4 ? "●●●●○" : liveScore == 3 ? "●●●○○" : liveScore == 2 ? "●●○○○" : liveScore == 1 ? "●○○○○" : "○○○○○"
+    string liveApTxt = dotsMeter + "  " + str.tostring(liveScore) + "/5" + (liveAPlus ? "  ✦" : "")
+    color  liveApClr = liveAPlus ? CLR_GOLD : liveScore >= 3 ? CLR_SKY : CLR_TEXT_DIM
+    table.cell(hud, 0, 7, "A+ METER", text_color=CLR_TEXT_MUTED, bgcolor=CLR_BG_DARK, text_size=hudTxtSize, text_halign=text.align_left)
+    table.cell(hud, 1, 7, liveApTxt, text_color=liveApClr, bgcolor=CLR_BG_DARK, text_size=hudTxtSize, text_halign=text.align_right)
+
+    // Row 8: Intraday Regime
+    string regTxt = bullAligned ? "● BULL ALIGNED" : bearAligned ? "● BEAR ALIGNED" : isBullArmed ? "◐ ARMED LONG" : isBearArmed ? "◐ ARMED SHORT" : "○ CONSOLIDATING"
+    color  regClr = bullAligned ? CLR_MINT_BRIGHT : bearAligned ? CLR_ROSE_BRIGHT : (isBullArmed or isBearArmed) ? CLR_SKY : CLR_AMBER
+    table.cell(hud, 0, 8, "MARKET REGIME", text_color=CLR_TEXT_MUTED, bgcolor=CLR_BG_ROW_ALT, text_size=hudTxtSize, text_halign=text.align_left)
+    table.cell(hud, 1, 8, regTxt, text_color=regClr, bgcolor=CLR_BG_ROW_ALT, text_size=hudTxtSize, text_halign=text.align_right)
+
+    // Row 9: Active Position Status
+    float  openR    = posDir == 1 and activeRisk > 0 ? (close - entryPrice) / activeRisk : posDir == -1 and activeRisk > 0 ? (entryPrice - close) / activeRisk : 0.0
+    string gradeTag = activeIsAPlus ? " [A+]" : ""
+    string openStr  = posDir == 1 ? ("▲ LONG" + gradeTag + " · " + (openR >= 0 ? "+" : "") + str.tostring(openR, "0.00") + "R") : posDir == -1 ? ("▼ SHORT" + gradeTag + " · " + (openR >= 0 ? "+" : "") + str.tostring(openR, "0.00") + "R") : "○ SCANNING"
+    color  openClr  = posDir != 0 ? (openR >= 0 ? CLR_MINT_BRIGHT : CLR_ROSE_BRIGHT) : CLR_TEXT_DIM
+    table.cell(hud, 0, 9, "ACTIVE POSITION", text_color=CLR_TEXT_MUTED, bgcolor=CLR_BG_DARK, text_size=hudTxtSize, text_halign=text.align_left)
+    table.cell(hud, 1, 9, openStr, text_color=openClr, bgcolor=CLR_BG_DARK, text_size=hudTxtSize, text_halign=text.align_right)
+
+// ============================================================================
+// 9. COMMERCIAL ALERT WEBHOOK TRIGGERS
+// ============================================================================
+alertcondition(longAlertFired, title="01 · LONG Position Entry", message="APEX 9/21 VWAP: LONG Entry ({{ticker}} {{interval}}) @ {{close}}")
+alertcondition(shortAlertFired, title="02 · SHORT Position Entry", message="APEX 9/21 VWAP: SHORT Entry ({{ticker}} {{interval}}) @ {{close}}")
+alertcondition(aPlusLongFired, title="03 · ✦ A+ LONG Confirmed", message="APEX 9/21 VWAP: A+ LONG Setup Confirmed ({{ticker}} {{interval}}) @ {{close}}")
+alertcondition(aPlusShortFired, title="04 · ✦ A+ SHORT Confirmed", message="APEX 9/21 VWAP: A+ SHORT Setup Confirmed ({{ticker}} {{interval}}) @ {{close}}")
+alertcondition(tp1AlertFired, title="05 · Partial TP1 Scale-Out", message="APEX 9/21 VWAP: TP1 Partial Target Reached ({{ticker}} {{interval}}) @ {{close}}")
+alertcondition(exitAlertFired, title="06 · Final Position Exit", message="APEX 9/21 VWAP: Position Closed ({{ticker}} {{interval}}) @ {{close}}")
