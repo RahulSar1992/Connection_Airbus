@@ -1,0 +1,426 @@
+//@version=6
+indicator("XAUUSD Mean Reversion PRO v1.0", overlay=true, max_labels_count=500)
+
+// =====================================================
+// 1. USER INPUTS
+// =====================================================
+
+groupSignal = "1. Mean Reversion Settings"
+
+zLength = input.int(20, "Z-Score Lookback", minval=5, group=groupSignal)
+zEntry = input.float(2.0, "Entry Z-Score", minval=0.5, step=0.1, group=groupSignal)
+setupExpiry = input.int(6, "Setup Expiry (Bars)", minval=1, group=groupSignal)
+
+groupTrend = "2. Market Regime Filters"
+
+useADX = input.bool(true, "Enable ADX Filters", group=groupTrend)
+adxLength = input.int(14, "ADX Length", minval=2, group=groupTrend)
+adxSmooth = input.int(14, "ADX Smoothing", minval=2, group=groupTrend)
+adx5Limit = input.float(20.0, "Chart ADX Maximum", group=groupTrend)
+adxHTFLimit = input.float(25.0, "Higher TF ADX Maximum", group=groupTrend)
+higherTF = input.timeframe("60", "Higher Timeframe", group=groupTrend)
+
+groupRisk = "3. Trade Management"
+
+atrLength = input.int(14, "ATR Length", minval=1, group=groupRisk)
+atrMultiplier = input.float(1.5, "Stop ATR Multiplier", minval=0.1, step=0.1, group=groupRisk)
+maxHolding = input.int(12, "Maximum Holding Bars", minval=1, group=groupRisk)
+
+groupSession = "4. Intraday Session"
+
+useSession = input.bool(false, "Enable Entry Session Filter", group=groupSession)
+tradeSession = input.session("0700-2000", "Entry Session (UTC)", group=groupSession)
+
+groupVisual = "5. Chart Display"
+
+showMean = input.bool(true, "Show Mean", group=groupVisual)
+showBands = input.bool(true, "Show Deviation Bands", group=groupVisual)
+showLevels = input.bool(true, "Show Entry / Stop Levels", group=groupVisual)
+showSignals = input.bool(true, "Show Trade Signals", group=groupVisual)
+
+// =====================================================
+// 2. VALIDATE TIMEFRAMES
+// =====================================================
+
+if barstate.isfirst
+    if not timeframe.isintraday
+        runtime.error("Use an intraday chart, preferably 5 minutes.")
+    if timeframe.in_seconds(higherTF) <= timeframe.in_seconds()
+        runtime.error("Higher timeframe must exceed chart timeframe.")
+
+// =====================================================
+// 3. Z-SCORE: PREVIOUS COMPLETED CANDLES
+// =====================================================
+
+mean = ta.sma(close, zLength)[1]
+deviation = ta.stdev(close, zLength)[1]
+
+zScore = not na(deviation) and deviation > 0 ? (close - mean) / deviation : na
+
+upperBand = mean + zEntry * deviation
+lowerBand = mean - zEntry * deviation
+
+// =====================================================
+// 4. ADX FILTERS
+// =====================================================
+
+[diPlus, diMinus, adxChart] = ta.dmi(adxLength, adxSmooth)
+
+// Calculate higher-timeframe ADX in its own context.
+getADX() =>
+    [p, m, a] = ta.dmi(adxLength, adxSmooth)
+    a
+
+// Previous CONFIRMED higher-timeframe ADX.
+// Offset + lookahead_on prevents future leakage.
+adxHigher = request.security(
+     syminfo.tickerid,
+     higherTF,
+     getADX()[1],
+     lookahead=barmerge.lookahead_on
+     )
+
+adxAllowed = not useADX or (
+     not na(adxChart) and
+     not na(adxHigher) and
+     adxChart < adx5Limit and
+     adxHigher < adxHTFLimit
+     )
+
+// =====================================================
+// 5. ATR AND SESSION FILTER
+// =====================================================
+
+atr = ta.atr(atrLength)
+
+sessionAllowed = not useSession or not na(
+     time(timeframe.period, tradeSession, "Etc/UTC")
+     )
+
+// =====================================================
+// 6. STATE VARIABLES
+// =====================================================
+
+// position: 1 = LONG, -1 = SHORT, 0 = FLAT
+var int position = 0
+
+// setup: 1 = LONG setup, -1 = SHORT setup
+var int setup = 0
+var int setupBar = na
+
+var float entryPrice = na
+var float stopPrice = na
+var float entryATR = na
+
+var int entryBar = na
+
+// Pending orders execute at next bar open.
+var int pendingEntry = 0
+var bool pendingExit = false
+
+// Events reset every bar.
+bool longEntryEvent = false
+bool shortEntryEvent = false
+bool longExitEvent = false
+bool shortExitEvent = false
+bool stopEvent = false
+bool meanExitEvent = false
+bool timeExitEvent = false
+
+// =====================================================
+// 7. EXECUTE PENDING ACTIONS AT NEXT BAR OPEN
+// =====================================================
+
+// These events are assigned to the execution bar.
+// Historical entry prices use the next candle's OPEN.
+// This is a simplified OHLC execution model.
+
+if barstate.isnew
+
+    // Process pending exit first.
+    if pendingExit and position != 0
+
+        if position == 1
+            longExitEvent := true
+        else
+            shortExitEvent := true
+
+        position := 0
+        entryPrice := na
+        stopPrice := na
+        entryATR := na
+        entryBar := na
+
+    pendingExit := false
+
+    // Process pending entry.
+    if pendingEntry != 0 and position == 0
+
+        position := pendingEntry
+        entryPrice := open
+        entryATR := atr[1]
+
+        if not na(entryATR)
+            if position == 1
+                stopPrice := entryPrice - atrMultiplier * entryATR
+                longEntryEvent := true
+            else
+                stopPrice := entryPrice + atrMultiplier * entryATR
+                shortEntryEvent := true
+
+            entryBar := bar_index
+
+        else
+            position := 0
+            entryPrice := na
+            stopPrice := na
+
+    pendingEntry := 0
+
+// =====================================================
+// 8. STOP-LOSS MANAGEMENT
+// =====================================================
+
+// The stop is assumed active from the entry bar.
+// OHLC does not identify exact intrabar execution.
+// A gap may produce a worse fill than the stop price.
+
+if position == 1 and not na(stopPrice)
+
+    if low <= stopPrice
+
+        stopEvent := true
+        longExitEvent := true
+
+        position := 0
+        entryPrice := na
+        stopPrice := na
+        entryATR := na
+        entryBar := na
+        pendingExit := false
+
+if position == -1 and not na(stopPrice)
+
+    if high >= stopPrice
+
+        stopEvent := true
+        shortExitEvent := true
+
+        position := 0
+        entryPrice := na
+        stopPrice := na
+        entryATR := na
+        entryBar := na
+        pendingExit := false
+
+// =====================================================
+// 9. CONFIRMED CANDLE LOGIC
+// =====================================================
+
+if barstate.isconfirmed
+
+    // ---------------------------------------------
+    // A. MANAGE EXISTING POSITIONS
+    // ---------------------------------------------
+
+    if position != 0 and not pendingExit
+
+        barsHeld = bar_index - entryBar
+
+        longMeanExit = position == 1 and zScore >= 0
+        shortMeanExit = position == -1 and zScore <= 0
+
+        holdingExpired = barsHeld >= maxHolding
+
+        if longMeanExit or shortMeanExit
+
+            pendingExit := true
+            meanExitEvent := true
+
+        else if holdingExpired
+
+            pendingExit := true
+            timeExitEvent := true
+
+    // ---------------------------------------------
+    // B. FIND NEW SETUPS
+    // ---------------------------------------------
+
+    if position == 0 and pendingEntry == 0 and not pendingExit
+
+        // Expire an old setup.
+        if setup != 0 and not na(setupBar)
+            if bar_index - setupBar > setupExpiry
+                setup := 0
+                setupBar := na
+
+        // Detect confirmation of an existing setup.
+        longConfirm = (
+             setup == 1 and
+             ta.crossover(zScore, -zEntry)
+             )
+
+        shortConfirm = (
+             setup == -1 and
+             ta.crossunder(zScore, zEntry)
+             )
+
+        // The setup must precede the confirmation.
+        setupValid = (
+             not na(setupBar) and
+             bar_index > setupBar and
+             bar_index - setupBar <= setupExpiry
+             )
+
+        canTrade = adxAllowed and sessionAllowed
+
+        if setupValid and canTrade and longConfirm
+
+            pendingEntry := 1
+            setup := 0
+            setupBar := na
+
+        else if setupValid and canTrade and shortConfirm
+
+            pendingEntry := -1
+            setup := 0
+            setupBar := na
+
+        // Detect fresh extremes after confirmation checks.
+        else if setup == 0
+
+            if zScore <= -zEntry
+                setup := 1
+                setupBar := bar_index
+
+            else if zScore >= zEntry
+                setup := -1
+                setupBar := bar_index
+
+    // Prevent stale setups while in a position.
+    if position != 0 or pendingEntry != 0
+        setup := 0
+        setupBar := na
+
+// =====================================================
+// 10. VISUAL PLOTS
+// =====================================================
+
+plot(
+     showMean ? mean : na,
+     title="Mean",
+     color=color.aqua,
+     linewidth=2
+     )
+
+plot(
+     showBands ? upperBand : na,
+     title="Upper Deviation",
+     color=color.new(color.red, 65)
+     )
+
+plot(
+     showBands ? lowerBand : na,
+     title="Lower Deviation",
+     color=color.new(color.lime, 65)
+     )
+
+plot(
+     showLevels and position != 0 ? entryPrice : na,
+     title="Entry Price",
+     color=color.yellow,
+     linewidth=2,
+     style=plot.style_linebr
+     )
+
+plot(
+     showLevels and position != 0 ? stopPrice : na,
+     title="Stop Loss",
+     color=color.red,
+     linewidth=2,
+     style=plot.style_linebr
+     )
+
+// =====================================================
+// 11. BUY AND SELL MARKERS
+// =====================================================
+
+plotshape(
+     showSignals and longEntryEvent,
+     title="LONG Entry",
+     text="BUY",
+     style=shape.labelup,
+     location=location.belowbar,
+     color=color.lime,
+     textcolor=color.black,
+     size=size.small
+     )
+
+plotshape(
+     showSignals and shortEntryEvent,
+     title="SHORT Entry",
+     text="SELL",
+     style=shape.labeldown,
+     location=location.abovebar,
+     color=color.red,
+     textcolor=color.white,
+     size=size.small
+     )
+
+plotshape(
+     showSignals and longExitEvent,
+     title="LONG Exit",
+     text="EXIT L",
+     style=shape.xcross,
+     location=location.abovebar,
+     color=color.orange,
+     size=size.small
+     )
+
+plotshape(
+     showSignals and shortExitEvent,
+     title="SHORT Exit",
+     text="EXIT S",
+     style=shape.xcross,
+     location=location.belowbar,
+     color=color.orange,
+     size=size.small
+     )
+
+// =====================================================
+// 12. ALERT CONDITIONS
+// =====================================================
+
+alertcondition(
+     longEntryEvent,
+     title="XAUUSD LONG Entry",
+     message="XAUUSD Mean Reversion: LONG entry"
+     )
+
+alertcondition(
+     shortEntryEvent,
+     title="XAUUSD SHORT Entry",
+     message="XAUUSD Mean Reversion: SHORT entry"
+     )
+
+alertcondition(
+     longExitEvent,
+     title="XAUUSD LONG Exit",
+     message="XAUUSD Mean Reversion: LONG exit"
+     )
+
+alertcondition(
+     shortExitEvent,
+     title="XAUUSD SHORT Exit",
+     message="XAUUSD Mean Reversion: SHORT exit"
+     )
+
+alertcondition(
+     stopEvent,
+     title="XAUUSD Stop Loss",
+     message="XAUUSD Mean Reversion: Stop loss triggered"
+     )
+
+// =====================================================
+// END OF INDICATOR
+// =====================================================
