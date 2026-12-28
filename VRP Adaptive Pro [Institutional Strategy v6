@@ -1,0 +1,689 @@
+//@version=6
+strategy(
+     title = "VRP Adaptive Pro [Institutional Strategy v6]",
+     shorttitle = "VRP Pro Strat",
+     overlay = true,
+     initial_capital = 100000,
+     default_qty_type = strategy.fixed,
+     default_qty_value = 1,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.02,
+     slippage = 2,
+     margin_long = 0,
+     margin_short = 0,
+     pyramiding = 0,
+     process_orders_on_close = false,
+     calc_on_every_tick = false,
+     max_labels_count = 500,
+     max_lines_count = 500,
+     max_boxes_count = 300
+ )
+
+// =============================================================================
+// VRP ADAPTIVE PRO — COMMERCIAL STRATEGY EDITION (PINE SCRIPT v6)
+// Architecture : Volatility-Normalized Log-Regression + R² + Efficiency Engine
+// Execution    : Full LONG / SHORT Positions (Entry, Partial TP1, BE, Trail,
+//                Thesis Reversal & Time Stop)
+// Operation    : 24/7 Continuous (Crypto, Forex, Gold, Futures, Global Indices)
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// 1. ORGANIZED USER INPUTS
+// -----------------------------------------------------------------------------
+string gTheme = "🎨 Visual Theme & HUD"
+string themePreset   = input.string("Obsidian Pro", "Color Theme", options = ["Obsidian Pro", "Terminal Amber", "Nordic Slate", "Arctic Light", "Custom"], group = gTheme)
+color  custBull      = input.color(#00D09C, "Custom Bull Accent", group = gTheme, inline = "cust1")
+color  custBear      = input.color(#FF4D6D, "Custom Bear Accent", group = gTheme, inline = "cust1")
+color  custTrail     = input.color(#F59E0B, "Custom Trail Accent", group = gTheme, inline = "cust2")
+color  custNeutral   = input.color(#64748B, "Custom Neutral", group = gTheme, inline = "cust2")
+bool   showRibbon    = input.bool(true, "Show Adaptive Equilibrium Ribbon", group = gTheme)
+bool   showBarColors = input.bool(true, "Subtle Regime Candle Coloring", group = gTheme)
+bool   showTradeBox  = input.bool(true, "Show Risk/Reward Projection Zones", group = gTheme)
+bool   keepHistZones = input.bool(false, "Keep Historical Trade Zones on Chart", group = gTheme)
+bool   showPriceTags = input.bool(true, "Show Live Right-Edge Price Tags", group = gTheme)
+bool   showSigPills  = input.bool(true, "Show Clean Entry / Exit Markers", group = gTheme)
+bool   showHud       = input.bool(true, "Show Institutional HUD", group = gTheme)
+string hudPosStr     = input.string("Top Right", "HUD Position", options = ["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group = gTheme, inline = "hud1")
+string hudSizeStr    = input.string("Small", "HUD Size", options = ["Compact", "Small", "Normal"], group = gTheme, inline = "hud1")
+
+string gExec  = "⚡ Execution, Sizing & Backtest Window"
+string tradeDirMode  = input.string("Both", "Allowed Trade Direction", options = ["Both", "Long Only", "Short Only"], group = gExec)
+bool   useRiskSizing = input.bool(true, "Use % Equity Risk Position Sizing", group = gExec)
+float  riskPct       = input.float(1.0, "Risk Per Trade (% Equity)", minval = 0.1, maxval = 5.0, step = 0.1, group = gExec)
+float  maxLevCap     = input.float(10.0, "Max Notional Leverage Cap (x)", minval = 1.0, maxval = 50.0, step = 1.0, group = gExec)
+float  fixedQty      = input.float(1.0, "Fixed Qty (if Risk Sizing Off)", minval = 0.001, step = 0.1, group = gExec)
+bool   roundIntQty   = input.bool(false, "Round Qty to Whole Contracts (Futures)", group = gExec)
+bool   useDateFilter = input.bool(false, "Enable Backtest Date Range", group = gExec)
+int    btStartDate   = input.time(timestamp("2020-01-01T00:00:00Z"), "Backtest Start", group = gExec)
+int    btEndDate     = input.time(timestamp("2030-12-31T23:59:59Z"), "Backtest End", group = gExec)
+
+string gCore  = "📊 Core Statistical Trend Engine"
+int    regLen        = input.int(30, "Regression & Efficiency Window", minval = 10, maxval = 200, group = gCore)
+float  vMinThresh    = input.float(1.15, "Min Normalized Drift (|v|)", minval = 0.3, maxval = 4.0, step = 0.05, group = gCore)
+float  r2MinThresh   = input.float(0.45, "Min Regression R²", minval = 0.10, maxval = 0.95, step = 0.05, group = gCore)
+float  kerMinThresh  = input.float(0.32, "Min Efficiency Ratio (KER)", minval = 0.10, maxval = 0.90, step = 0.02, group = gCore)
+float  vHqThresh     = input.float(1.65, "High-Quality Drift (|v|)", minval = 0.5, maxval = 5.0, step = 0.05, group = gCore)
+float  r2HqThresh    = input.float(0.62, "High-Quality R²", minval = 0.20, maxval = 0.95, step = 0.05, group = gCore)
+float  kerHqThresh   = input.float(0.45, "High-Quality KER", minval = 0.15, maxval = 0.95, step = 0.02, group = gCore)
+bool   hqOnly        = input.bool(false, "Filter: High-Quality Setups Only", group = gCore)
+
+string gEntry = "🎯 Entry Structure & Anti-Chasing"
+int    pbWindow      = input.int(5, "Pullback Lookback (Bars)", minval = 2, maxval = 20, group = gEntry)
+float  pbZoneMult    = input.float(0.25, "Equilibrium Pullback Buffer (ATR)", minval = 0.0, maxval = 1.5, step = 0.05, group = gEntry)
+float  pbMaxDepth    = input.float(1.50, "Max Pullback Depth (ATR)", minval = 0.5, maxval = 3.5, step = 0.1, group = gEntry)
+int    brkLen        = input.int(12, "Continuation Breakout Window", minval = 5, maxval = 60, group = gEntry)
+float  brkBodyMin    = input.float(0.45, "Breakout Min Body Ratio", minval = 0.1, maxval = 0.9, step = 0.05, group = gEntry)
+float  maxExtAtr     = input.float(1.85, "Max Extension Filter (ATR)", minval = 0.8, maxval = 4.0, step = 0.05, group = gEntry)
+
+string gVol   = "🌊 Volatility Regime"
+int    atrLen        = input.int(14, "ATR Length", minval = 5, maxval = 50, group = gVol)
+int    volBaseLen    = input.int(100, "Baseline Volatility SMA", minval = 30, maxval = 300, group = gVol)
+float  volLowCutoff  = input.float(0.75, "Low Volatility Threshold", minval = 0.3, maxval = 0.95, step = 0.05, group = gVol)
+float  volHighCutoff = input.float(1.65, "High Volatility Threshold", minval = 1.1, maxval = 2.5, step = 0.05, group = gVol)
+float  volDeadFloor  = input.float(0.45, "Dead Volatility Floor", minval = 0.1, maxval = 0.8, step = 0.05, group = gVol)
+float  volPanicCeil  = input.float(2.20, "Panic Volatility Ceiling", minval = 1.5, maxval = 4.0, step = 0.1, group = gVol)
+
+string gRisk  = "🛡️ Risk Geometry & Adaptive Exits"
+int    swingLen      = input.int(10, "Structural Stop Lookback", minval = 3, maxval = 30, group = gRisk)
+float  slBufferAtr   = input.float(0.35, "Stop Structural Buffer (ATR)", minval = 0.0, maxval = 1.5, step = 0.05, group = gRisk)
+float  slMinAtr      = input.float(1.20, "Min Stop Distance (ATR)", minval = 0.5, maxval = 3.0, step = 0.1, group = gRisk)
+float  slMaxAtr      = input.float(3.00, "Max Stop Distance (ATR)", minval = 1.5, maxval = 6.0, step = 0.1, group = gRisk)
+float  tp1RrMult     = input.float(2.00, "Partial TP1 Target (R)", minval = 1.0, maxval = 6.0, step = 0.1, group = gRisk)
+float  partialPct    = input.float(50.0, "Partial Exit % at TP1 (0=Runner, 100=Full TP)", minval = 0.0, maxval = 100.0, step = 5.0, group = gRisk)
+float  tpRefMult     = input.float(2.50, "Visual Target Projection (R)", minval = 1.5, maxval = 6.0, step = 0.1, group = gRisk)
+bool   useBeShift    = input.bool(true, "Enable Break-Even Ratchet", group = gRisk)
+float  beTriggerR    = input.float(1.50, "Break-Even Trigger (R)", minval = 0.5, maxval = 3.0, step = 0.1, group = gRisk)
+float  trailAtrMult  = input.float(2.50, "Chandelier Trailing Stop (ATR)", minval = 1.0, maxval = 5.0, step = 0.1, group = gRisk)
+float  invVThresh    = input.float(0.90, "Thesis Invalidation Opposing |v|", minval = 0.3, maxval = 3.0, step = 0.05, group = gRisk)
+int    maxHoldBars   = input.int(40, "Time-Stop Max Stagnant Bars", minval = 10, maxval = 200, group = gRisk)
+float  minProgR      = input.float(0.50, "Min Progress Before Time-Stop (R)", minval = 0.0, maxval = 2.0, step = 0.1, group = gRisk)
+
+string gHtf   = "🔭 Optional Higher-Timeframe Filter"
+bool   useHtf        = input.bool(false, "Enable Non-Repainting HTF Filter", group = gHtf)
+string htfTf         = input.timeframe("240", "Higher Timeframe", group = gHtf)
+
+// -----------------------------------------------------------------------------
+// 2. THEME PALETTE & FORMATTING HELPERS
+// -----------------------------------------------------------------------------
+f_getTheme(string _name, color _cb, color _cr, color _ct, color _cn) =>
+    color _bull   = #00D09C
+    color _bear   = #FF4D6D
+    color _trail  = #F59E0B
+    color _neut   = #64748B
+    color _bg     = color.new(#0B1120, 8)
+    color _hdr    = color.new(#020617, 4)
+    color _rowAlt = color.new(#111A2E, 10)
+    color _border = color.new(#1E293B, 0)
+    color _txt    = #F8FAFC
+    color _muted  = #94A3B8
+
+    if _name == "Terminal Amber"
+        _bull   := #22C55E
+        _bear   := #EF4444
+        _trail  := #F59E0B
+        _neut   := #78716C
+        _bg     := color.new(#0C0A09, 6)
+        _hdr    := color.new(#000000, 2)
+        _rowAlt := color.new(#1C1917, 8)
+        _border := color.new(#292524, 0)
+        _txt    := #FAFAF9
+        _muted  := #A8A29E
+    else if _name == "Nordic Slate"
+        _bull   := #38BDF8
+        _bear   := #FB7185
+        _trail  := #FBBF24
+        _neut   := #64748B
+        _bg     := color.new(#0F172A, 8)
+        _hdr    := color.new(#0B1120, 4)
+        _rowAlt := color.new(#1E293B, 14)
+        _border := color.new(#334155, 0)
+        _txt    := #F1F5F9
+        _muted  := #94A3B8
+    else if _name == "Arctic Light"
+        _bull   := #059669
+        _bear   := #E11D48
+        _trail  := #D97706
+        _neut   := #94A3B8
+        _bg     := color.new(#FFFFFF, 6)
+        _hdr    := color.new(#F1F5F9, 2)
+        _rowAlt := color.new(#F8FAFC, 6)
+        _border := color.new(#CBD5E1, 0)
+        _txt    := #0F172A
+        _muted  := #475569
+    else if _name == "Custom"
+        _bull   := _cb
+        _bear   := _cr
+        _trail  := _ct
+        _neut   := _cn
+    [_bull, _bear, _trail, _neut, _bg, _hdr, _rowAlt, _border, _txt, _muted]
+
+[cBull, cBear, cTrail, cNeutral, cHudBg, cHudHdr, cHudAlt, cHudBdr, cTxtMain, cTxtMuted] = f_getTheme(themePreset, custBull, custBear, custTrail, custNeutral)
+
+f_meterBar(float _ratio) =>
+    float _clamped = math.max(0.0, math.min(1.0, _ratio))
+    int   _filled  = int(math.round(_clamped * 8.0))
+    string _out    = ""
+    for _i = 1 to 8
+        _out += _i <= _filled ? "▮" : "▯"
+    _out
+
+// -----------------------------------------------------------------------------
+// 3. CORE STATISTICAL ENGINE (IDENTICAL O(1) CLOSED-FORM MATH)
+// -----------------------------------------------------------------------------
+f_calcTrendMetrics(int _len) =>
+    float _safeClose = math.max(close, syminfo.mintick)
+    float _prevClose = math.max(nz(close[1], close), syminfo.mintick)
+    float _logC      = math.log(_safeClose)
+    float _logRet    = math.log(_safeClose / _prevClose)
+    float _lrNow     = ta.linreg(_logC, _len, 0)
+    float _lrPrev    = ta.linreg(_logC, _len, 1)
+    float _slope     = _lrNow - _lrPrev
+    float _regMid    = math.exp(_lrNow)
+    float _retVol    = ta.stdev(_logRet, _len)
+    float _vStat     = (not na(_retVol) and _retVol > 1e-12) ? (_slope * math.sqrt(float(_len)) / _retVol) : 0.0
+    float _sigmaX    = math.sqrt((float(_len) * float(_len) - 1.0) / 12.0)
+    float _sigmaY    = ta.stdev(_logC, _len)
+    float _rVal      = (not na(_sigmaY) and _sigmaY > 1e-12) ? (_slope * _sigmaX / _sigmaY) : 0.0
+    float _r2        = math.min(1.0, _rVal * _rVal)
+    float _absStep   = math.abs(close - nz(close[1], close))
+    float _pathSum   = math.sum(_absStep, _len)
+    float _netDisp   = math.abs(close - nz(close[_len], close))
+    float _ker       = (not na(_pathSum) and _pathSum > 1e-12) ? math.min(1.0, _netDisp / _pathSum) : 0.0
+    [_slope, _regMid, _vStat, _r2, _ker]
+
+f_calcTrendDir(int _len, float _vMin, float _r2Min, float _kerMin) =>
+    [_, _, _v, _r2, _ker] = f_calcTrendMetrics(_len)
+    int _dir = 0
+    if _v >= _vMin and _r2 >= _r2Min and _ker >= _kerMin
+        _dir := 1
+    else if _v <= -_vMin and _r2 >= _r2Min and _ker >= _kerMin
+        _dir := -1
+    _dir
+
+// Unconditional Global Series Calculations
+[slopeLog, regMid, vStat, r2Val, kerVal] = f_calcTrendMetrics(regLen)
+
+float atrVal       = ta.atr(atrLen)
+float atrBase      = ta.sma(atrVal, volBaseLen)
+float volRatio     = (not na(atrVal) and not na(atrBase) and atrBase > 1e-12) ? (atrVal / atrBase) : 1.0
+float safeAtr      = (not na(atrVal) and atrVal > 1e-12) ? atrVal : syminfo.mintick
+float extAtr       = (close - regMid) / safeAtr
+
+float effGeo       = math.sqrt(math.max(0.0, r2Val * kerVal))
+float trendScore   = (slopeLog >= 0.0 ? 1.0 : -1.0) * math.min(math.abs(vStat) / 2.0, 1.5) * effGeo
+float strengthPct  = math.min(1.0, math.abs(trendScore) / 1.15)
+
+float pbLowest     = ta.lowest(low, pbWindow)
+float pbHighest    = ta.highest(high, pbWindow)
+float brkHighPrev  = ta.highest(high, brkLen)[1]
+float brkLowPrev   = ta.lowest(low, brkLen)[1]
+float swingLow     = ta.lowest(low, swingLen)
+float swingHigh    = ta.highest(high, swingLen)
+float barRange     = math.max(high - low, syminfo.mintick)
+float bullBodyRat  = (close - open) / barRange
+float bearBodyRat  = (open - close) / barRange
+
+// Optional Non-Repainting HTF Confirmation
+int  chartSec      = timeframe.in_seconds(timeframe.period)
+int  htfSec        = timeframe.in_seconds(htfTf)
+bool htfActive     = useHtf and htfSec > chartSec
+int  rawHtfDir     = request.security(
+     syminfo.tickerid,
+     htfTf,
+     f_calcTrendDir(regLen, vMinThresh, r2MinThresh, kerMinThresh)[1],
+     gaps = barmerge.gaps_off,
+     lookahead = barmerge.lookahead_on
+ )
+int  htfDir        = htfActive ? nz(rawHtfDir, 0) : 0
+
+// -----------------------------------------------------------------------------
+// 4. REGIME & SIGNAL LOGIC (24/7 CONTINUOUS — IDENTICAL RULES)
+// -----------------------------------------------------------------------------
+int  warmupBars    = math.max(regLen, math.max(volBaseLen, math.max(brkLen, swingLen))) + 5
+bool hasWarmup     = bar_index >= warmupBars and not na(atrVal) and not na(regMid)
+bool inDateRange   = not useDateFilter or (time >= btStartDate and time <= btEndDate)
+
+bool bullTrend     = hasWarmup and vStat >= vMinThresh and r2Val >= r2MinThresh and kerVal >= kerMinThresh
+bool bearTrend     = hasWarmup and vStat <= -vMinThresh and r2Val >= r2MinThresh and kerVal >= kerMinThresh
+bool isRanging     = hasWarmup and kerVal < kerMinThresh and r2Val < r2MinThresh
+
+string marketRegime = (bullTrend or bearTrend) ? "Trending" : (isRanging ? "Ranging" : "Uncertain")
+string trendDirStr  = bullTrend ? "Bullish" : (bearTrend ? "Bearish" : "Neutral")
+string volRegimeStr = volRatio < volLowCutoff ? "Low" : (volRatio > volHighCutoff ? "High" : "Normal")
+
+bool volPermitted   = volRatio >= volDeadFloor and volRatio <= volPanicCeil
+bool htfAllowsLong  = not htfActive or htfDir == 1
+bool htfAllowsShort = not htfActive or htfDir == -1
+bool dirAllowsLong  = tradeDirMode != "Short Only"
+bool dirAllowsShort = tradeDirMode != "Long Only"
+
+// Entry Triggers
+bool pbLongCond    = pbLowest <= regMid + pbZoneMult * safeAtr and pbLowest >= regMid - pbMaxDepth * safeAtr and close > regMid and close > open and close > high[1]
+bool brkLongCond   = not na(brkHighPrev) and close > brkHighPrev and bullBodyRat >= brkBodyMin
+bool extLongOk     = extAtr <= maxExtAtr
+
+bool pbShortCond   = pbHighest >= regMid - pbZoneMult * safeAtr and pbHighest <= regMid + pbMaxDepth * safeAtr and close < regMid and close < open and close < low[1]
+bool brkShortCond  = not na(brkLowPrev) and close < brkLowPrev and bearBodyRat >= brkBodyMin
+bool extShortOk    = extAtr >= -maxExtAtr
+
+bool rawLongSetup  = hasWarmup and inDateRange and dirAllowsLong and bullTrend and volPermitted and extLongOk and htfAllowsLong and (pbLongCond or brkLongCond)
+bool rawShortSetup = hasWarmup and inDateRange and dirAllowsShort and bearTrend and volPermitted and extShortOk and htfAllowsShort and (pbShortCond or brkShortCond)
+
+bool hqMetricsOk   = math.abs(vStat) >= vHqThresh and r2Val >= r2HqThresh and kerVal >= kerHqThresh and volRegimeStr == "Normal"
+bool longIsHq      = rawLongSetup and hqMetricsOk
+bool shortIsHq     = rawShortSetup and hqMetricsOk
+
+bool validLongSetup  = rawLongSetup and (not hqOnly or longIsHq)
+bool validShortSetup = rawShortSetup and (not hqOnly or shortIsHq)
+
+// Risk Geometry & Dynamic Position Sizing
+float rawSlLong  = swingLow - slBufferAtr * safeAtr
+float riskLong   = math.max(slMinAtr * safeAtr, math.min(slMaxAtr * safeAtr, close - rawSlLong))
+float rawSlShort = swingHigh + slBufferAtr * safeAtr
+float riskShort  = math.max(slMinAtr * safeAtr, math.min(slMaxAtr * safeAtr, rawSlShort - close))
+
+f_calcQty(float _riskDist) =>
+    float _qty = fixedQty
+    if useRiskSizing and strategy.equity > 0.0 and _riskDist > 0.0 and close > 0.0
+        float _pv        = math.max(syminfo.pointvalue, 1e-9)
+        float _riskCash  = strategy.equity * (riskPct / 100.0)
+        float _riskUnit  = _riskDist * _pv
+        float _maxQtyLev = (strategy.equity * maxLevCap) / (close * _pv)
+        float _rawQty    = math.min(_riskCash / _riskUnit, _maxQtyLev)
+        _qty := roundIntQty ? math.max(1.0, math.floor(_rawQty)) : math.max(0.001, _rawQty)
+    _qty
+
+// Consecutive Thesis Invalidation Counters
+bool oppBearInv = vStat <= -invVThresh and r2Val >= r2MinThresh
+bool oppBullInv = vStat >= invVThresh and r2Val >= r2MinThresh
+
+var int bearInvStreak = 0
+var int bullInvStreak = 0
+if barstate.isconfirmed
+    bearInvStreak := oppBearInv ? bearInvStreak + 1 : 0
+    bullInvStreak := oppBullInv ? bullInvStreak + 1 : 0
+
+// -----------------------------------------------------------------------------
+// 5. STRATEGY EXECUTION ENGINE (PROPER LONG / SHORT POSITIONS & EXITS)
+// -----------------------------------------------------------------------------
+var float  initStop      = na
+var float  activeStop    = na
+var float  initRisk      = na
+var float  tp1Price      = na
+var float  targetPrice   = na
+var float  tradePeak     = na
+var int    entryBarIdx   = na
+var bool   tp1Filled     = false
+var bool   beApplied     = false
+var string activeQuality = "None"
+var string entryTrigger  = ""
+
+// Active Visual Box & Tag Handles
+var box   bxProfit    = na
+var box   bxRisk      = na
+var line  lnEntry     = na
+var label lblEntryTag = na
+var label lblSlTag    = na
+var label lblTpTag    = na
+
+// Position Transition Detection (Synced to Broker Emulator Fills)
+bool isFlat   = strategy.position_size == 0
+bool isLong   = strategy.position_size > 0
+bool isShort  = strategy.position_size < 0
+bool wasFlat  = nz(strategy.position_size[1], 0.0) == 0.0
+bool wasLong  = nz(strategy.position_size[1], 0.0) > 0.0
+bool wasShort = nz(strategy.position_size[1], 0.0) < 0.0
+
+int  closedNow       = strategy.closedtrades
+int  closedPrev      = nz(strategy.closedtrades[1], 0)
+bool newClosedTrade  = closedNow > closedPrev
+bool justEnteredLong  = isLong and not wasLong
+bool justEnteredShort = isShort and not wasShort
+bool justExitedFull   = (not wasFlat and isFlat) or (wasFlat and isFlat and newClosedTrade)
+bool justHitPartial   = not isFlat and newClosedTrade
+
+float effVisMult = partialPct >= 100.0 ? tp1RrMult : tpRefMult
+
+// A. Handle Completed Position Exit Visuals & Clean Reset
+if justExitedFull
+    if showSigPills and closedNow > 0
+        int    lastIdx  = closedNow - 1
+        string exReason = strategy.closedtrades.exit_comment(lastIdx)
+        float  exProfit = strategy.closedtrades.profit(lastIdx)
+        string exText   = exReason != "" ? exReason : "Exit"
+        color  exTxtCol = exProfit >= 0.0 ? cBull : cBear
+        float  exY      = wasShort ? (low - 0.30 * safeAtr) : (high + 0.30 * safeAtr)
+        string exStyle  = wasShort ? label.style_label_up : label.style_label_down
+        label.new(bar_index, exY, "✕ " + exText, style = exStyle, color = color.new(cHudHdr, 8), textcolor = exTxtCol, size = size.tiny)
+
+    if not keepHistZones
+        box.delete(bxProfit)
+        box.delete(bxRisk)
+        line.delete(lnEntry)
+    else
+        if not na(bxProfit)
+            box.set_right(bxProfit, bar_index)
+        if not na(bxRisk)
+            box.set_right(bxRisk, bar_index)
+        if not na(lnEntry)
+            line.set_x2(lnEntry, bar_index)
+
+    bxProfit      := na
+    bxRisk        := na
+    lnEntry       := na
+    initStop      := na
+    activeStop    := na
+    initRisk      := na
+    tp1Price      := na
+    targetPrice   := na
+    tradePeak     := na
+    entryBarIdx   := na
+    tp1Filled     := false
+    beApplied     := false
+    activeQuality := "None"
+    entryTrigger  := ""
+
+if justHitPartial
+    tp1Filled := true
+    if showSigPills
+        float tpY     = isLong ? (high + 0.25 * safeAtr) : (low - 0.25 * safeAtr)
+        string tpStl  = isLong ? label.style_label_down : label.style_label_up
+        label.new(bar_index, tpY, "✓ TP1", style = tpStl, color = color.new(cBull, 15), textcolor = #020617, size = size.tiny)
+
+// B. Anchor Visuals to Actual Executed Entry Fill Price
+if justEnteredLong
+    float fillPx = strategy.position_avg_price
+    float rDist  = math.max(nz(initRisk, slMinAtr * safeAtr), syminfo.mintick)
+    entryBarIdx := bar_index
+    tradePeak   := high
+    targetPrice := fillPx + effVisMult * rDist
+    tp1Price    := fillPx + tp1RrMult * rDist
+
+    if showSigPills
+        string pillTxt = activeQuality == "High" ? "▲ LONG · HQ" : "▲ LONG"
+        label.new(bar_index, low - 0.35 * safeAtr, pillTxt, style = label.style_label_up, color = cBull, textcolor = #020617, size = size.tiny)
+
+    if showTradeBox
+        bxProfit := box.new(bar_index, targetPrice, bar_index + 2, fillPx, border_color = color.new(cBull, 65), border_width = 1, bgcolor = color.new(cBull, 88))
+        bxRisk   := box.new(bar_index, fillPx, bar_index + 2, nz(activeStop, fillPx - rDist), border_color = color.new(cBear, 65), border_width = 1, bgcolor = color.new(cBear, 88))
+        lnEntry  := line.new(bar_index, fillPx, bar_index + 2, fillPx, color = color.new(cTxtMain, 45), width = 1, style = line.style_dashed)
+
+if justEnteredShort
+    float fillPx = strategy.position_avg_price
+    float rDist  = math.max(nz(initRisk, slMinAtr * safeAtr), syminfo.mintick)
+    entryBarIdx := bar_index
+    tradePeak   := low
+    targetPrice := fillPx - effVisMult * rDist
+    tp1Price    := fillPx - tp1RrMult * rDist
+
+    if showSigPills
+        string pillTxt = activeQuality == "High" ? "▼ SHORT · HQ" : "▼ SHORT"
+        label.new(bar_index, high + 0.35 * safeAtr, pillTxt, style = label.style_label_down, color = cBear, textcolor = #FFFFFF, size = size.tiny)
+
+    if showTradeBox
+        bxProfit := box.new(bar_index, fillPx, bar_index + 2, targetPrice, border_color = color.new(cBull, 65), border_width = 1, bgcolor = color.new(cBull, 88))
+        bxRisk   := box.new(bar_index, nz(activeStop, fillPx + rDist), bar_index + 2, fillPx, border_color = color.new(cBear, 65), border_width = 1, bgcolor = color.new(cBear, 88))
+        lnEntry  := line.new(bar_index, fillPx, bar_index + 2, fillPx, color = color.new(cTxtMain, 45), width = 1, style = line.style_dashed)
+
+// C. Manage Active LONG Position (Break-Even, Chandelier Trail, Partial TP1, Reversal & Time Stop)
+if isLong
+    float avgPx    = strategy.position_avg_price
+    int   barsHeld = bar_index - nz(entryBarIdx, bar_index)
+    float rDist    = math.max(nz(initRisk, slMinAtr * safeAtr), syminfo.mintick)
+    tradePeak     := math.max(nz(tradePeak, high), high)
+
+    float nextSl = nz(activeStop, avgPx - rDist)
+    if useBeShift and not beApplied and close >= avgPx + beTriggerR * rDist
+        beApplied := true
+        nextSl    := math.max(nextSl, avgPx + 0.10 * rDist)
+    float chandSl = tradePeak - trailAtrMult * safeAtr
+    activeStop   := math.max(nextSl, chandSl)
+
+    bool   trailActive = activeStop > nz(initStop, activeStop)
+    string slLabel     = trailActive ? "Trail Stop" : "Stop Loss"
+    string alSlMsg     = "{\"event\":\"" + (trailActive ? "TRAIL_STOP" : "STOP_LOSS") + "\",\"side\":\"LONG\",\"ticker\":\"" + syminfo.ticker + "\",\"tf\":\"" + timeframe.period + "\",\"stop\":" + str.tostring(activeStop, format.mintick) + "}"
+    string alTpMsg     = "{\"event\":\"TP1_HIT\",\"side\":\"LONG\",\"ticker\":\"" + syminfo.ticker + "\",\"tf\":\"" + timeframe.period + "\",\"tp\":" + str.tostring(tp1Price, format.mintick) + "}"
+
+    if partialPct > 0.0 and not tp1Filled
+        strategy.exit("L-TP1", from_entry = "LONG", qty_percent = partialPct, limit = nz(tp1Price, avgPx + tp1RrMult * rDist), stop = activeStop, comment_profit = "TP1", comment_loss = slLabel, alert_profit = alTpMsg, alert_loss = alSlMsg)
+    if partialPct < 100.0
+        strategy.exit("L-RUN", from_entry = "LONG", stop = activeStop, comment_loss = slLabel, alert_loss = alSlMsg)
+
+    if bearInvStreak >= 2
+        strategy.close("LONG", comment = "Reversal", alert_message = "{\"event\":\"THESIS_REVERSAL\",\"side\":\"LONG\",\"ticker\":\"" + syminfo.ticker + "\",\"tf\":\"" + timeframe.period + "\"}")
+    else if barsHeld >= maxHoldBars and (close - avgPx) < minProgR * rDist
+        strategy.close("LONG", comment = "Time Stop", alert_message = "{\"event\":\"TIME_STOP\",\"side\":\"LONG\",\"ticker\":\"" + syminfo.ticker + "\",\"tf\":\"" + timeframe.period + "\"}")
+
+// D. Manage Active SHORT Position
+if isShort
+    float avgPx    = strategy.position_avg_price
+    int   barsHeld = bar_index - nz(entryBarIdx, bar_index)
+    float rDist    = math.max(nz(initRisk, slMinAtr * safeAtr), syminfo.mintick)
+    tradePeak     := math.min(nz(tradePeak, low), low)
+
+    float nextSl = nz(activeStop, avgPx + rDist)
+    if useBeShift and not beApplied and close <= avgPx - beTriggerR * rDist
+        beApplied := true
+        nextSl    := math.min(nextSl, avgPx - 0.10 * rDist)
+    float chandSl = tradePeak + trailAtrMult * safeAtr
+    activeStop   := math.min(nextSl, chandSl)
+
+    bool   trailActive = activeStop < nz(initStop, activeStop)
+    string slLabel     = trailActive ? "Trail Stop" : "Stop Loss"
+    string alSlMsg     = "{\"event\":\"" + (trailActive ? "TRAIL_STOP" : "STOP_LOSS") + "\",\"side\":\"SHORT\",\"ticker\":\"" + syminfo.ticker + "\",\"tf\":\"" + timeframe.period + "\",\"stop\":" + str.tostring(activeStop, format.mintick) + "}"
+    string alTpMsg     = "{\"event\":\"TP1_HIT\",\"side\":\"SHORT\",\"ticker\":\"" + syminfo.ticker + "\",\"tf\":\"" + timeframe.period + "\",\"tp\":" + str.tostring(tp1Price, format.mintick) + "}"
+
+    if partialPct > 0.0 and not tp1Filled
+        strategy.exit("S-TP1", from_entry = "SHORT", qty_percent = partialPct, limit = nz(tp1Price, avgPx - tp1RrMult * rDist), stop = activeStop, comment_profit = "TP1", comment_loss = slLabel, alert_profit = alTpMsg, alert_loss = alSlMsg)
+    if partialPct < 100.0
+        strategy.exit("S-RUN", from_entry = "SHORT", stop = activeStop, comment_loss = slLabel, alert_loss = alSlMsg)
+
+    if bullInvStreak >= 2
+        strategy.close("SHORT", comment = "Reversal", alert_message = "{\"event\":\"THESIS_REVERSAL\",\"side\":\"SHORT\",\"ticker\":\"" + syminfo.ticker + "\",\"tf\":\"" + timeframe.period + "\"}")
+    else if barsHeld >= maxHoldBars and (avgPx - close) < minProgR * rDist
+        strategy.close("SHORT", comment = "Time Stop", alert_message = "{\"event\":\"TIME_STOP\",\"side\":\"SHORT\",\"ticker\":\"" + syminfo.ticker + "\",\"tf\":\"" + timeframe.period + "\"}")
+
+// E. Queue New LONG / SHORT Entries When Flat (With Immediate Protective Bracket)
+if isFlat and not justExitedFull
+    if validLongSetup and riskLong > 0.0
+        float q = f_calcQty(riskLong)
+        if q > 0.0
+            float slPx  = close - riskLong
+            float tp1Px = close + tp1RrMult * riskLong
+            float tpRef = close + effVisMult * riskLong
+            string tier = longIsHq ? "High" : "Standard"
+            string trig = pbLongCond ? "Pullback" : "Breakout"
+            string msg  = "{\"event\":\"LONG_ENTRY\",\"ticker\":\"" + syminfo.ticker + "\",\"tf\":\"" + timeframe.period + "\",\"tier\":\"" + tier + "\",\"trigger\":\"" + trig + "\",\"qty\":" + str.tostring(q, "#.###") + ",\"sl\":" + str.tostring(slPx, format.mintick) + ",\"tp1\":" + str.tostring(tp1Px, format.mintick) + "}"
+
+            initStop      := slPx
+            activeStop    := slPx
+            initRisk      := riskLong
+            tp1Price      := tp1Px
+            targetPrice   := tpRef
+            tp1Filled     := false
+            beApplied     := false
+            activeQuality := tier
+            entryTrigger  := trig
+
+            strategy.entry("LONG", strategy.long, qty = q, comment = tier == "High" ? "LONG [HQ]" : "LONG", alert_message = msg)
+            if partialPct > 0.0
+                strategy.exit("L-TP1", from_entry = "LONG", qty_percent = partialPct, limit = tp1Px, stop = slPx, comment_profit = "TP1", comment_loss = "Stop Loss")
+            if partialPct < 100.0
+                strategy.exit("L-RUN", from_entry = "LONG", stop = slPx, comment_loss = "Stop Loss")
+
+    else if validShortSetup and riskShort > 0.0
+        float q = f_calcQty(riskShort)
+        if q > 0.0
+            float slPx  = close + riskShort
+            float tp1Px = close - tp1RrMult * riskShort
+            float tpRef = close - effVisMult * riskShort
+            string tier = shortIsHq ? "High" : "Standard"
+            string trig = pbShortCond ? "Pullback" : "Breakout"
+            string msg  = "{\"event\":\"SHORT_ENTRY\",\"ticker\":\"" + syminfo.ticker + "\",\"tf\":\"" + timeframe.period + "\",\"tier\":\"" + tier + "\",\"trigger\":\"" + trig + "\",\"qty\":" + str.tostring(q, "#.###") + ",\"sl\":" + str.tostring(slPx, format.mintick) + ",\"tp1\":" + str.tostring(tp1Px, format.mintick) + "}"
+
+            initStop      := slPx
+            activeStop    := slPx
+            initRisk      := riskShort
+            tp1Price      := tp1Px
+            targetPrice   := tpRef
+            tp1Filled     := false
+            beApplied     := false
+            activeQuality := tier
+            entryTrigger  := trig
+
+            strategy.entry("SHORT", strategy.short, qty = q, comment = tier == "High" ? "SHORT [HQ]" : "SHORT", alert_message = msg)
+            if partialPct > 0.0
+                strategy.exit("S-TP1", from_entry = "SHORT", qty_percent = partialPct, limit = tp1Px, stop = slPx, comment_profit = "TP1", comment_loss = "Stop Loss")
+            if partialPct < 100.0
+                strategy.exit("S-RUN", from_entry = "SHORT", stop = slPx, comment_loss = "Stop Loss")
+
+// Dynamically Extend Active Trade Projection Boxes & Lock-In Profit Color
+if not isFlat and showTradeBox
+    float avgPx    = strategy.position_avg_price
+    int   rightBar = bar_index + 3
+    if not na(bxProfit)
+        box.set_right(bxProfit, rightBar)
+    if not na(lnEntry)
+        line.set_x2(lnEntry, rightBar)
+    if not na(bxRisk) and not na(activeStop)
+        box.set_right(bxRisk, rightBar)
+        if isLong
+            bool inProfitLock = activeStop >= avgPx
+            box.set_top(bxRisk, inProfitLock ? activeStop : avgPx)
+            box.set_bottom(bxRisk, inProfitLock ? avgPx : activeStop)
+            box.set_bgcolor(bxRisk, inProfitLock ? color.new(cTrail, 84) : color.new(cBear, 88))
+            box.set_border_color(bxRisk, inProfitLock ? color.new(cTrail, 55) : color.new(cBear, 65))
+        else
+            bool inProfitLock = activeStop <= avgPx
+            box.set_top(bxRisk, inProfitLock ? avgPx : activeStop)
+            box.set_bottom(bxRisk, inProfitLock ? activeStop : avgPx)
+            box.set_bgcolor(bxRisk, inProfitLock ? color.new(cTrail, 84) : color.new(cBear, 88))
+            box.set_border_color(bxRisk, inProfitLock ? color.new(cTrail, 55) : color.new(cBear, 65))
+
+// -----------------------------------------------------------------------------
+// 6. HIGH-CRAFT CHART VISUALIZATION
+// -----------------------------------------------------------------------------
+// A. Adaptive Regression Equilibrium Ribbon
+color gradBull  = color.from_gradient(strengthPct, 0.25, 1.0, color.new(cBull, 45), cBull)
+color gradBear  = color.from_gradient(strengthPct, 0.25, 1.0, color.new(cBear, 45), cBear)
+color regColor  = bullTrend ? gradBull : (bearTrend ? gradBear : color.new(cNeutral, 35))
+color fillColor = bullTrend ? color.new(cBull, 89) : (bearTrend ? color.new(cBear, 89) : color.new(cNeutral, 93))
+
+float envUpper = hasWarmup ? regMid + 0.70 * safeAtr : na
+float envLower = hasWarmup ? regMid - 0.70 * safeAtr : na
+
+pMid   = plot(showRibbon and hasWarmup ? regMid : na, "Equilibrium Core", color = regColor, linewidth = 2)
+pUpper = plot(showRibbon and hasWarmup ? envUpper : na, "Upper Value Band", color = color.new(regColor, 78), linewidth = 1)
+pLower = plot(showRibbon and hasWarmup ? envLower : na, "Lower Value Band", color = color.new(regColor, 78), linewidth = 1)
+fill(pUpper, pLower, color = showRibbon ? fillColor : na, title = "Equilibrium Value Zone")
+
+// B. Active Trailing Stop Stepped Line
+plot(not isFlat ? activeStop : na, "Active Stop / Trail", color = cTrail, style = plot.style_linebr, linewidth = 2)
+
+// C. Subtle Regime Bar Coloring
+bool  isUpBar = close >= open
+color barTint = na
+if showBarColors and hasWarmup
+    if bullTrend
+        barTint := isUpBar ? color.new(cBull, 10) : color.new(cBull, 45)
+    else if bearTrend
+        barTint := isUpBar ? color.new(cBear, 45) : color.new(cBear, 10)
+    else
+        barTint := isUpBar ? color.new(cNeutral, 35) : color.new(cNeutral, 55)
+barcolor(barTint)
+
+// D. Floating Right-Edge Price Tags (Active Position Only, Last Bar Render)
+if barstate.islast
+    label.delete(lblEntryTag)
+    label.delete(lblSlTag)
+    label.delete(lblTpTag)
+    lblEntryTag := na
+    lblSlTag    := na
+    lblTpTag    := na
+
+    if showPriceTags and not isFlat and not na(initRisk) and initRisk > 0.0
+        int    tagX   = bar_index + 4
+        float  avgPx  = strategy.position_avg_price
+        float  openR  = isLong ? (close - avgPx) / initRisk : (avgPx - close) / initRisk
+        string rSign  = openR >= 0.0 ? "+" : ""
+        string entTxt = "ENTRY  " + str.tostring(avgPx, format.mintick) + "  (" + rSign + str.tostring(openR, "#.##") + "R)"
+        string slLbl  = beApplied ? "TRAIL/BE  " : "STOP  "
+        string slTxt  = slLbl + str.tostring(activeStop, format.mintick)
+        string tpTxt  = "TARGET  " + str.tostring(targetPrice, format.mintick) + "  (1:" + str.tostring(effVisMult, "#.#") + ")"
+
+        lblEntryTag := label.new(tagX, avgPx, entTxt, style = label.style_label_left, color = color.new(cHudHdr, 5), textcolor = cTxtMain, size = size.tiny)
+        lblSlTag    := label.new(tagX, activeStop, slTxt, style = label.style_label_left, color = color.new(cTrail, 10), textcolor = #020617, size = size.tiny)
+        lblTpTag    := label.new(tagX, targetPrice, tpTxt, style = label.style_label_left, color = color.new(cBull, 10), textcolor = #020617, size = size.tiny)
+
+// -----------------------------------------------------------------------------
+// 7. CLEAN INSTITUTIONAL HUD (LAST BAR RENDER ONLY)
+// -----------------------------------------------------------------------------
+string hudPos = switch hudPosStr
+    "Top Left"     => position.top_left
+    "Bottom Right" => position.bottom_right
+    "Bottom Left"  => position.bottom_left
+    => position.top_right
+
+string txtSz = switch hudSizeStr
+    "Compact" => size.tiny
+    "Normal"  => size.normal
+    => size.small
+
+var table hud = table.new(hudPos, 2, 12, bgcolor = cHudBg, border_color = cHudBdr, border_width = 1, frame_color = cHudBdr, frame_width = 1)
+
+f_hudRow(table _t, int _row, string _k, string _v, color _vCol, bool _alt) =>
+    color _bg = _alt ? cHudAlt : cHudBg
+    table.cell(_t, 0, _row, "  " + _k, text_color = cTxtMuted, text_size = txtSz, text_halign = text.align_left, bgcolor = _bg)
+    table.cell(_t, 1, _row, _v + "  ", text_color = _vCol, text_size = txtSz, text_halign = text.align_right, bgcolor = _bg)
+
+if showHud and barstate.islast
+    float  avgPx    = strategy.position_avg_price
+    float  openR    = (not isFlat and not na(initRisk) and initRisk > 0.0) ? (isLong ? (close - avgPx) / initRisk : (avgPx - close) / initRisk) : 0.0
+    string statusBg = isLong ? "● LONG ACTIVE" : (isShort ? "● SHORT ACTIVE" : "● SCANNING 24/7")
+    color  statusCl = isLong ? cBull : (isShort ? cBear : cTxtMuted)
+
+    string regDot   = marketRegime == "Trending" ? "● " : "○ "
+    color  regCol   = marketRegime == "Trending" ? cBull : (marketRegime == "Ranging" ? cTrail : cTxtMuted)
+    color  dirCol   = bullTrend ? cBull : (bearTrend ? cBear : cTxtMuted)
+    string meterStr = f_meterBar(strengthPct) + "  " + str.tostring(math.round(strengthPct * 100.0)) + "%"
+    color  volCol   = volRegimeStr == "Normal" ? cBull : cTrail
+
+    string qualVal  = not isFlat ? (activeQuality + " · " + entryTrigger) : "Standby"
+    color  qualCol  = activeQuality == "High" ? cBull : (activeQuality == "Standard" ? cTrail : cTxtMuted)
+
+    string entVal   = not isFlat ? str.tostring(avgPx, format.mintick) : "—"
+    string slVal    = not isFlat ? str.tostring(activeStop, format.mintick) : "—"
+    string tpVal    = not isFlat ? str.tostring(targetPrice, format.mintick) : "—"
+    string pnlVal   = not isFlat ? ((openR >= 0.0 ? "+" : "") + str.tostring(openR, "#.##") + "R  (1:" + str.tostring(effVisMult, "#.#") + ")") : "—"
+    color  pnlCol   = isFlat ? cTxtMuted : (openR >= 0.0 ? cBull : cBear)
+
+    // Compact Live Strategy Performance Footer
+    int    nTrd     = strategy.closedtrades
+    float  wrPct    = nTrd > 0 ? (float(strategy.wintrades) / float(nTrd)) * 100.0 : 0.0
+    float  gLoss    = math.abs(strategy.grossloss)
+    float  pfVal    = gLoss > 0.0 ? (strategy.grossprofit / gLoss) : 0.0
+    string perfVal  = "PF " + str.tostring(pfVal, "#.##") + " · WR " + str.tostring(wrPct, "#.#") + "% · N=" + str.tostring(nTrd)
+    color  perfCol  = nTrd == 0 ? cTxtMuted : (pfVal >= 1.3 ? cBull : (pfVal >= 1.0 ? cTrail : cBear))
+
+    // Header Bar
+    table.cell(hud, 0, 0, "  VRP ADAPTIVE PRO", text_color = cTxtMain, text_size = txtSz, text_halign = text.align_left, bgcolor = cHudHdr)
+    table.cell(hud, 1, 0, syminfo.ticker + " · " + timeframe.period + "  ", text_color = cTxtMuted, text_size = txtSz, text_halign = text.align_right, bgcolor = cHudHdr)
+
+    // Market Diagnostics Block
+    f_hudRow(hud, 1,  "Status",       statusBg,                                            statusCl, false)
+    f_hudRow(hud, 2,  "Regime",       regDot + marketRegime,                               regCol,   true)
+    f_hudRow(hud, 3,  "Trend Bias",   trendDirStr + "  (v=" + str.tostring(vStat, "#.##") + ")", dirCol, false)
+    f_hudRow(hud, 4,  "Strength",     meterStr,                                            dirCol,   true)
+    f_hudRow(hud, 5,  "Volatility",   volRegimeStr + "  (" + str.tostring(volRatio, "#.##") + "x)", volCol, false)
+    f_hudRow(hud, 6,  "Setup Tier",   qualVal,                                             qualCol,  true)
+
+    // Active Position Telemetry Block
+    f_hudRow(hud, 7,  "Entry Fill",   entVal,                                              cTxtMain, false)
+    f_hudRow(hud, 8,  "Stop / Trail", slVal,                                               not isFlat ? cTrail : cTxtMuted, true)
+    f_hudRow(hud, 9,  "Target",       tpVal,                                               not isFlat ? cBull : cTxtMuted,  false)
+    f_hudRow(hud, 10, "Live R / R:R", pnlVal,                                              pnlCol,   true)
+
+    // Strategy Performance Footer
+    f_hudRow(hud, 11, "Backtest",     perfVal,                                             perfCol,  false)
+
+
