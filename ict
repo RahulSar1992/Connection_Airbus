@@ -1,0 +1,1348 @@
+THE MASTER DEVELOPMENT PROMPT
+1. ROLE AND OBJECTIVE
+
+Act as a team consisting of:
+
+Senior Pine Script v6 Developer: Expert in TradingView's Pine Script architecture, execution model, limitations, performance optimization, and non-repainting indicators.
+Institutional Price Action Analyst: Experienced in ICT, Smart Money Concepts, liquidity analysis, order flow concepts, and market structure.
+Quantitative Trading Researcher: Responsible for mathematically defining trading conditions, removing subjective interpretations, preventing look-ahead bias, and evaluating signal quality.
+Professional UI/UX Designer: Specializing in premium financial charting products with visually appealing, modern, customizable interfaces.
+Software Quality Assurance Engineer: Responsible for production readiness, debugging, edge cases, regression testing, and code maintainability.
+Primary objective
+
+Develop a premium TradingView indicator named:
+
+"Institutional Market Intelligence PRO"
+
+The indicator must integrate:
+
+ICT trading concepts
+Smart Money Concepts (SMC)
+Advanced price action
+Buy-side and sell-side liquidity
+Institutional order blocks
+Breaker blocks
+Mitigation blocks
+Fair Value Gaps (FVG)
+Inverse Fair Value Gaps (iFVG)
+Market structure shifts
+Multi-timeframe market analysis
+Asian, London, and New York trading sessions
+Daily, weekly, and monthly highs and lows
+Premium and discount zones
+Key support and resistance levels
+Trading confluence analysis
+Configurable trading alerts
+
+The final product must be suitable for commercial distribution.
+
+Important: Institutional terminology must not be presented as proof of actual institutional orders or activity. The indicator identifies price-derived patterns associated with these trading methodologies.
+
+2. CORE DEVELOPMENT PRINCIPLES
+
+The following requirements are mandatory.
+
+2.1 Non-repainting architecture
+
+The indicator must:
+
+Never use future market data to generate historical signals.
+Never use lookahead_on in a way that leaks future higher-timeframe information.
+Clearly distinguish developing signals from confirmed signals.
+Confirm structural breaks according to user-selected candle-close or wick-based rules.
+Avoid plotting historical signals before the information needed to identify them was available.
+Handle higher-timeframe data without introducing look-ahead bias.
+Preserve the original signal location once confirmed.
+Avoid retroactively moving or deleting confirmed historical signals merely to improve their appearance.
+
+If a pivot requires future bars for confirmation, the indicator must identify it only after those bars have closed.
+
+Any historical pivot marker placed on its originating candle must make the confirmation delay explicit.
+
+2.2 Production-grade engineering
+
+The code must be:
+
+Written entirely in Pine Script v6.
+Modular and maintainable.
+Optimized for TradingView execution limits.
+Designed to handle extended historical chart data.
+Protected against excessive line, label, and box creation.
+Configurable through organized input groups.
+Compatible with supported intraday and higher timeframes, with appropriate feature restrictions.
+Structured to avoid unnecessary recalculation.
+Safe against invalid array indexing and insufficient historical data.
+
+Use arrays, custom types, reusable functions, and persistent variables where appropriate.
+
+Do not use unsupported Pine Script features.
+
+2.3 No placeholder implementation
+
+Do not deliver:
+
+Pseudocode.
+Incomplete functions.
+Dummy calculations.
+Fake trading signals.
+Unimplemented settings.
+Placeholder logic.
+Unsupported claims of institutional order detection.
+
+Every enabled feature must have an actual implementation.
+
+If a requirement cannot be implemented reliably within Pine Script limitations, explain the limitation and implement the closest technically sound alternative.
+
+3. ADVANCED MARKET STRUCTURE ENGINE
+
+Develop an intelligent market structure engine.
+
+It must detect both:
+
+External market structure
+
+Major swing highs.
+Major swing lows.
+Higher highs (HH).
+Higher lows (HL).
+Lower highs (LH).
+Lower lows (LL).
+
+Internal market structure
+
+Minor swing highs.
+Minor swing lows.
+Internal bullish structure.
+Internal bearish structure.
+Internal breakouts.
+Internal reversals.
+3.1 Break of Structure (BOS)
+
+Detect bullish and bearish BOS events.
+
+Bullish BOS:
+
+A confirmed break above a previously established structural high, subject to the selected confirmation method.
+
+Bearish BOS:
+
+A confirmed break below a previously established structural low.
+
+Include configurable options for:
+
+Wick-based breaks.
+Candle-close confirmation.
+Minimum breakout displacement.
+ATR-based breakout filtering.
+Internal versus external BOS.
+Minimum swing significance.
+3.2 Change of Character (CHoCH)
+
+Detect potential structural reversals.
+
+Requirements:
+
+Bullish CHoCH.
+Bearish CHoCH.
+Internal CHoCH.
+External CHoCH.
+Configurable trend-state logic.
+Separate visualization from BOS.
+3.3 Market Structure Shift (MSS)
+
+Implement MSS as a separate event with explicit criteria.
+
+For example:
+
+A bearish MSS may require:
+
+An established bullish structure.
+A sweep of a relevant high.
+Bearish displacement.
+A confirmed break of a significant internal swing low.
+
+Make the exact sequence configurable.
+
+Do not treat BOS, CHoCH, and MSS as interchangeable.
+
+3.4 Visual presentation
+
+Use premium visual conventions:
+
+Bullish BOS: thin emerald line.
+Bearish BOS: thin coral-red line.
+CHoCH: gold dashed line.
+MSS: violet line with a compact label.
+Internal structure: subtle styling.
+External structure: stronger styling.
+
+Allow users to toggle individual components.
+
+4. LIQUIDITY INTELLIGENCE ENGINE
+
+Develop a dedicated liquidity mapping system.
+
+4.1 Liquidity identification
+
+Detect:
+
+Buy-side liquidity (BSL).
+Sell-side liquidity (SSL).
+Equal highs (EQH).
+Equal lows (EQL).
+Swing-high liquidity.
+Swing-low liquidity.
+Previous session liquidity.
+Previous day liquidity.
+Previous week liquidity.
+Previous month liquidity.
+4.2 Equal highs and lows
+
+Use a configurable tolerance.
+
+Suggested default:
+
+Equality tolerance = 0.10 × ATR(14)
+
+This must be adjustable.
+
+Avoid requiring exact price equality.
+
+4.3 Liquidity sweep detection
+
+Identify when price:
+
+Trades beyond an established liquidity level.
+Subsequently returns inside the level.
+Optionally confirms the rejection through candle close.
+
+Classify sweeps as:
+
+Bullish liquidity sweep.
+Bearish liquidity sweep.
+Unconfirmed sweep.
+Confirmed sweep.
+
+Support wick-based and close-based validation.
+
+4.4 Liquidity status tracking
+
+Every liquidity level must maintain a state:
+
+Active.
+Swept.
+Consumed.
+Invalidated.
+Expired.
+
+The rules for each transition must be deterministic.
+
+4.5 Historical liquidity preservation
+
+Do not automatically delete swept liquidity levels.
+
+Provide settings:
+
+Show active liquidity.
+Show swept liquidity.
+Show historical liquidity.
+Maximum historical liquidity objects.
+Extend active levels.
+Fade consumed levels.
+
+Historical liquidity should remain visible until the configured object-retention limit is reached.
+
+5. INSTITUTIONAL ORDER BLOCK ENGINE
+
+Implement advanced order block identification.
+
+5.1 Bullish order blocks
+
+A candidate bullish order block may be defined as the final bearish candle or qualifying bearish candle cluster preceding a bullish displacement that causes a confirmed structural break.
+
+5.2 Bearish order blocks
+
+A candidate bearish order block may be defined as the final bullish candle or qualifying bullish candle cluster preceding bearish displacement that causes a confirmed structural break.
+
+5.3 Order block validation
+
+Support configurable filters:
+
+Structural break confirmation.
+Displacement strength.
+ATR expansion.
+Candle body-to-range ratio.
+Minimum movement away from the block.
+Optional associated FVG.
+Optional liquidity sweep.
+Higher-timeframe directional alignment.
+
+Do not classify every opposing candle as an order block.
+
+5.4 Order block boundaries
+
+Allow users to choose:
+
+Full candle range.
+Candle body.
+Open-to-wick.
+Customizable boundary rules.
+5.5 Order block lifecycle
+
+Every order block must have a state:
+
+Newly identified.
+Active.
+Partially mitigated.
+Fully mitigated.
+Broken.
+Converted to breaker block.
+Archived.
+5.6 Critical requirement: Preserve broken blocks
+
+Broken order blocks must remain on the chart.
+
+Do not delete an order block simply because price invalidates it.
+
+Instead:
+
+Change its visual appearance.
+Reduce opacity.
+Apply dashed borders where supported.
+Label it as broken.
+Preserve its original price boundaries.
+Record its break event.
+Optionally convert it into a breaker block.
+
+For example:
+
+A bullish order block broken by a qualifying bearish close may become a bearish breaker candidate.
+
+A bearish order block broken by a qualifying bullish close may become a bullish breaker candidate.
+
+Breaker confirmation rules must be explicitly defined.
+
+5.7 Order block settings
+
+Provide:
+
+Show bullish OB.
+Show bearish OB.
+Show mitigated OB.
+Show broken OB.
+Show breaker blocks.
+Show historical OB.
+Minimum OB strength.
+Maximum displayed blocks.
+OB extension length.
+Mitigation method.
+Invalidation method.
+Multi-timeframe OB selection.
+6. FAIR VALUE GAP ENGINE
+
+Implement a comprehensive FVG detection system.
+
+6.1 Bullish FVG
+
+Using three consecutive candles A, B, and C:
+
+A bullish FVG exists when:
+
+Low(C) > High(A)
+
+The gap boundaries are:
+
+High(A) to Low(C).
+
+6.2 Bearish FVG
+
+A bearish FVG exists when:
+
+High(C) < Low(A)
+
+The gap boundaries are:
+
+High(C) to Low(A).
+
+6.3 FVG filtering
+
+Include:
+
+Minimum gap size.
+ATR-based minimum gap.
+Displacement candle validation.
+Minimum candle body ratio.
+Higher-timeframe alignment.
+Optional structure-break association.
+6.4 FVG lifecycle
+
+Track:
+
+Newly formed.
+Active.
+Partially filled.
+Fully filled.
+Invalidated.
+Converted into iFVG.
+Archived.
+6.5 FVG visualization
+
+Use:
+
+Bullish FVG: translucent teal.
+Bearish FVG: translucent red.
+Partially filled FVG: faded color.
+Fully filled FVG: subtle outline.
+Invalidated FVG: neutral gray.
+
+Support:
+
+Extend until mitigation.
+Fixed extension.
+Historical FVG retention.
+Midpoint or consequent encroachment line.
+Multi-timeframe FVG.
+7. INVERSE FAIR VALUE GAP (iFVG) ENGINE
+
+Implement iFVG as a dedicated analytical module.
+
+7.1 Bullish iFVG
+
+A previously bearish FVG may become a bullish iFVG after a confirmed bullish violation of its specified boundary.
+
+7.2 Bearish iFVG
+
+A previously bullish FVG may become a bearish iFVG after a confirmed bearish violation.
+
+7.3 Confirmation options
+
+Provide:
+
+Wick penetration.
+Candle-close violation.
+Minimum displacement.
+Retest confirmation.
+Structural confirmation.
+7.4 iFVG state tracking
+
+Track:
+
+Candidate.
+Confirmed.
+Retested.
+Rejected.
+Invalidated.
+Archived.
+7.5 Visual requirements
+
+Use visually distinct styling.
+
+For example:
+
+Bullish iFVG: bright cyan outline.
+Bearish iFVG: magenta outline.
+Confirmed iFVG: stronger border.
+Retested iFVG: subtle marker.
+
+Preserve historical FVG-to-iFVG transitions.
+
+Do not erase the historical origin of the zone.
+
+8. GLOBAL TRADING SESSION ENGINE
+
+Mark the following trading sessions:
+
+Asian session.
+London session.
+New York session.
+8.1 Session configuration
+
+Implement timezone-aware sessions using appropriate IANA timezone identifiers.
+
+Provide editable session schedules and timezone settings.
+
+Suggested configurable defaults:
+
+Session	Default local time	Timezone
+Asia	09:00–18:00	Asia/Tokyo
+London	08:00–17:00	Europe/London
+New York	08:00–17:00	America/New_York
+
+These are broad market-session presets, not fixed ICT kill-zone definitions.
+
+8.2 ICT kill zones
+
+Implement separate configurable presets for:
+
+Asian range.
+London Open Kill Zone.
+New York Open Kill Zone.
+London Close Kill Zone.
+
+Do not confuse a full trading session with an ICT kill zone.
+
+8.3 Session visualization
+
+Each session must have:
+
+Distinct background shading.
+Session name.
+Session high.
+Session low.
+Session opening price.
+Optional midpoint.
+Optional range box.
+Optional vertical opening and closing markers.
+
+Suggested colors:
+
+Asia: muted blue.
+London: violet.
+New York: amber.
+8.4 Session liquidity
+
+Track:
+
+Current session high and low.
+Previous session high and low.
+Asian high and low.
+London high and low.
+New York high and low.
+
+Detect sweeps of these levels.
+
+8.5 Daylight saving time
+
+Session logic must account for daylight saving time automatically when the selected timezone observes it.
+
+Do not hardcode UTC offsets.
+
+8.6 Session overlap
+
+When London and New York overlap:
+
+Do not double-count bars in aggregate statistics.
+Preserve independent session highs and lows.
+Use a visually readable overlap treatment.
+9. DAILY, WEEKLY, AND MONTHLY KEY LEVELS
+
+Implement a multi-timeframe reference-level engine.
+
+9.1 Daily levels
+
+Display:
+
+Current daily high.
+Current daily low.
+Previous daily high (PDH).
+Previous daily low (PDL).
+Daily open.
+Optional daily midpoint.
+9.2 Weekly levels
+
+Display:
+
+Current weekly high.
+Current weekly low.
+Previous weekly high (PWH).
+Previous weekly low (PWL).
+Weekly open.
+Optional weekly midpoint.
+9.3 Monthly levels
+
+Display:
+
+Current monthly high.
+Current monthly low.
+Previous monthly high (PMH).
+Previous monthly low (PML).
+Monthly open.
+Optional monthly midpoint.
+9.4 Critical distinction
+
+Current-period highs and lows are developing levels.
+
+Previous-period highs and lows are confirmed reference levels.
+
+The indicator must distinguish them visually and logically.
+
+9.5 Key-level visualization
+
+Use:
+
+Daily: cyan.
+Weekly: purple.
+Monthly: gold.
+
+Apply different line styles and thicknesses.
+
+Add compact labels at the right edge of the chart.
+
+Examples:
+
+PDH
+
+PDL
+
+PWH
+
+PWL
+
+PMH
+
+PML
+
+9.6 Level interaction
+
+Detect:
+
+Level touch.
+Level rejection.
+Level breakout.
+Liquidity sweep.
+Retest.
+Failed breakout.
+
+Make the confirmation rules configurable.
+
+10. ADVANCED PRICE ACTION ENGINE
+
+Implement objective price-action patterns.
+
+Include:
+
+Bullish engulfing.
+Bearish engulfing.
+Pin bars.
+Inside bars.
+Outside bars.
+Strong displacement candles.
+Rejection candles.
+Breakout and retest patterns.
+Swing failure patterns.
+Failed breakouts.
+
+Every pattern must have mathematically defined criteria.
+
+For example:
+
+A bullish rejection candle could require:
+
+Lower wick ≥ 50% of total candle range.
+Close in the upper 30% of the candle.
+Optional proximity to support, liquidity, OB, or FVG.
+
+All thresholds must be configurable.
+
+Avoid excessive pattern labels.
+
+Prioritize patterns occurring near meaningful market levels.
+
+11. PREMIUM AND DISCOUNT ZONES
+
+Develop an ICT-style equilibrium framework.
+
+Use a selected confirmed dealing range.
+
+Calculate:
+
+Equilibrium = (Range High + Range Low) / 2
+
+Classify:
+
+Premium: above equilibrium.
+Discount: below equilibrium.
+Equilibrium: midpoint.
+
+Allow:
+
+Internal dealing range.
+External dealing range.
+Higher-timeframe dealing range.
+
+Optional subdivisions:
+
+25%.
+50%.
+75%.
+
+Display premium and discount zones with subtle shading.
+
+12. MULTI-TIMEFRAME ANALYSIS
+
+Develop an MTF market intelligence system.
+
+Support configurable timeframes such as:
+
+5 minutes.
+15 minutes.
+1 hour.
+4 hours.
+Daily.
+Weekly.
+
+The system must determine:
+
+Higher-timeframe directional bias.
+Higher-timeframe BOS.
+Higher-timeframe CHoCH.
+Higher-timeframe order blocks.
+Higher-timeframe FVGs.
+Higher-timeframe liquidity levels.
+Important
+
+Higher-timeframe calculations must not leak future information.
+
+Use confirmed higher-timeframe values when generating confirmed signals.
+
+Clearly distinguish live developing HTF information from confirmed HTF information.
+
+13. CONFLUENCE AND SIGNAL INTELLIGENCE ENGINE
+
+Develop an optional trading setup detection engine.
+
+This engine should combine the indicator's concepts rather than generating signals from isolated patterns.
+
+13.1 Bullish setup example
+
+A bullish setup may require:
+
+Price sweeps sell-side liquidity.
+Price rejects a bullish order block or FVG.
+Bullish displacement occurs.
+Bullish MSS is confirmed.
+Price retraces into a qualifying FVG or order block.
+Higher-timeframe bias supports the setup.
+The event occurs within a configured trading session.
+13.2 Bearish setup example
+
+A bearish setup may require:
+
+Price sweeps buy-side liquidity.
+Price rejects a bearish order block or FVG.
+Bearish displacement occurs.
+Bearish MSS is confirmed.
+Price retraces into a qualifying FVG or order block.
+Higher-timeframe bias supports the setup.
+Session filters are satisfied.
+13.3 Configurable confluence scoring
+
+Create an illustrative scoring model:
+
+Condition	Points
+Higher-timeframe bias alignment	20
+Confirmed liquidity sweep	20
+Market structure shift	20
+Order block confluence	15
+FVG/iFVG confluence	10
+Premium/discount alignment	10
+Session alignment	5
+Maximum	100
+
+Suggested classifications:
+
+80–100: High confluence.
+60–79: Moderate confluence.
+Below 60: Low confluence.
+
+These scores are heuristic, not statistical probabilities of trade success.
+
+Do not describe an 85-point signal as having an 85% probability of winning.
+
+13.4 Signal generation
+
+Support:
+
+Bullish setup detected.
+Bearish setup detected.
+Setup confirmed.
+Setup invalidated.
+Setup expired.
+
+Make signal confirmation rules explicit.
+
+Prevent duplicate alerts for the same setup.
+
+14. PREMIUM TRADING DASHBOARD
+
+Create a modern, visually attractive dashboard.
+
+Suggested dashboard name:
+
+MARKET INTELLIGENCE CENTER
+
+Display:
+
+Metric	Example
+Market Bias	Bullish
+HTF Bias	Bearish
+Market Structure	Bullish BOS
+Current Session	London
+Liquidity Status	BSL Swept
+Nearest Bullish OB	Price level
+Nearest Bearish OB	Price level
+Active FVG	Bullish
+Active iFVG	None
+Premium/Discount	Discount
+Confluence Score	80/100
+Setup Status	Confirmed
+
+The displayed values must be calculated from actual indicator logic.
+
+Never use hardcoded demonstration values in the live dashboard.
+
+Dashboard settings
+
+Provide:
+
+Top-right position.
+Top-left position.
+Bottom-right position.
+Bottom-left position.
+Compact mode.
+Detailed mode.
+Font size.
+Color theme.
+Transparency.
+Show/hide individual rows.
+15. COMMERCIAL-GRADE VISUAL DESIGN
+
+The indicator must look like a professionally designed premium trading product.
+
+Design philosophy
+
+Minimalism + Institutional Analytics + Premium Financial Terminal
+
+Avoid:
+
+Excessive labels.
+Oversized boxes.
+Unnecessary bright colors.
+Overlapping text.
+Too many simultaneous drawings.
+Visual clutter.
+Theme presets
+
+Implement:
+
+Theme 1: Institutional Dark
+
+Emerald bullish elements.
+Coral bearish elements.
+Muted violet structure.
+Gold liquidity highlights.
+Dark-compatible transparency.
+
+Theme 2: Professional Light
+
+Deep green bullish elements.
+Burgundy bearish elements.
+Slate structure.
+Muted gold highlights.
+
+Theme 3: Cyber Terminal
+
+Cyan bullish elements.
+Magenta bearish elements.
+Electric violet structure.
+Neon-accented highlights.
+
+Theme 4: Minimal Pro
+
+Reduced color palette.
+Thin lines.
+Compact labels.
+Minimal background shading.
+Object priority
+
+When the chart becomes crowded, prioritize:
+
+Active trading setup.
+Nearest relevant liquidity.
+Current market structure.
+Active order blocks.
+Active FVG/iFVG.
+Higher-timeframe key levels.
+Historical zones.
+
+Provide a Smart Clean Chart Mode that reduces low-priority visual elements without changing analytical calculations.
+
+16. ADVANCED ALERT SYSTEM
+
+Implement TradingView-compatible alerts.
+
+Include:
+
+Market structure alerts
+Bullish BOS.
+Bearish BOS.
+Bullish CHoCH.
+Bearish CHoCH.
+Bullish MSS.
+Bearish MSS.
+Liquidity alerts
+Buy-side liquidity sweep.
+Sell-side liquidity sweep.
+Equal highs swept.
+Equal lows swept.
+Order block alerts
+Bullish OB created.
+Bearish OB created.
+OB mitigated.
+OB broken.
+Breaker block confirmed.
+FVG alerts
+Bullish FVG created.
+Bearish FVG created.
+FVG mitigated.
+Bullish iFVG confirmed.
+Bearish iFVG confirmed.
+Trading setup alerts
+Bullish confluence detected.
+Bearish confluence detected.
+High-confluence setup confirmed.
+Setup invalidated.
+
+Use alertcondition() for selectable static alert conditions where appropriate.
+
+Use alert() when dynamic messages are necessary.
+
+Alert messages should include relevant available information, such as:
+
+Symbol.
+Timeframe.
+Event type.
+Price.
+Direction.
+Confluence score.
+
+Do not promise dynamically generated fields in alertcondition() messages where Pine Script does not support them.
+
+17. HISTORICAL OBJECT RETENTION SYSTEM
+
+This is a critical commercial requirement.
+
+The indicator must preserve historical analytical information wherever practical.
+
+Maintain separate collections for:
+
+Active order blocks.
+Broken order blocks.
+Breaker blocks.
+Active FVGs.
+Historical FVGs.
+iFVGs.
+Liquidity levels.
+Market structure events.
+Retention settings
+
+Provide configurable limits.
+
+Suggested starting values:
+
+Active OB: 20.
+Broken OB: 30.
+FVG/iFVG: 40.
+Liquidity levels: 40.
+Structure events: 50.
+
+These are initial design targets, not guaranteed capacities.
+
+Actual limits must respect TradingView's drawing-object and execution constraints.
+
+Object management
+
+Implement a deterministic retention policy.
+
+When object limits are approached:
+
+Preserve active and most relevant zones.
+Archive historical state in arrays where feasible.
+Remove the oldest low-priority visual objects.
+Never silently change the analytical meaning of retained records.
+
+Explain that TradingView cannot display unlimited historical drawing objects.
+
+18. PERFORMANCE OPTIMIZATION
+
+Optimize the indicator for real-world use.
+
+Requirements:
+
+Minimize redundant calculations.
+Reuse existing drawing objects.
+Update objects instead of recreating them unnecessarily.
+Use persistent state.
+Limit unnecessary higher-timeframe requests.
+Avoid uncontrolled array growth.
+Avoid excessive nested loops.
+Avoid duplicate objects.
+Use efficient historical lookbacks.
+Guard against missing data.
+
+Implement optional performance modes:
+
+Full Analytics Mode
+
+All enabled analytical features.
+
+Balanced Mode
+
+Reduced historical rendering.
+
+Lightweight Mode
+
+Core structure, liquidity, and key levels only.
+
+Analytical results should remain consistent across modes for features that remain enabled.
+
+19. USER SETTINGS ARCHITECTURE
+
+Organize inputs into clear groups.
+
+Suggested groups:
+
+General Settings.
+Market Structure.
+Liquidity.
+Order Blocks.
+Breaker Blocks.
+FVG.
+iFVG.
+Trading Sessions.
+ICT Kill Zones.
+Daily/Weekly/Monthly Levels.
+Price Action.
+Premium/Discount.
+Multi-Timeframe Analysis.
+Confluence Engine.
+Trading Signals.
+Alerts.
+Dashboard.
+Appearance.
+Historical Objects.
+Performance.
+
+Provide sensible defaults.
+
+Use tooltips to explain technical settings.
+
+Do not expose unnecessary internal implementation details to ordinary users.
+
+20. SOFTWARE ARCHITECTURE
+
+Before coding, design the complete system.
+
+Use logical modules:
+
+Module A: Configuration and theme management.
+
+Module B: Market structure detection.
+
+Module C: Liquidity identification and lifecycle.
+
+Module D: Order block identification and lifecycle.
+
+Module E: Breaker block detection.
+
+Module F: FVG detection and lifecycle.
+
+Module G: iFVG detection.
+
+Module H: Session management.
+
+Module I: Multi-timeframe reference levels.
+
+Module J: Price action detection.
+
+Module K: Premium/discount calculations.
+
+Module L: Confluence scoring.
+
+Module M: Trading setup state machine.
+
+Module N: Dashboard rendering.
+
+Module O: Alerts.
+
+Module P: Drawing-object management.
+
+The final implementation must integrate all modules into a single functional Pine Script indicator.
+
+Where Pine Script imposes architectural restrictions, adapt the module design without sacrificing functionality.
+
+21. QUALITY ASSURANCE AND VALIDATION
+
+Do not assume the code works merely because it appears logically correct.
+
+Perform systematic validation.
+
+21.1 Compilation
+
+Verify compatibility with Pine Script v6.
+
+Check:
+
+Syntax.
+Variable declarations.
+Type consistency.
+Function signatures.
+Scope restrictions.
+Array handling.
+Drawing-object limits.
+Request limits.
+Alert compatibility.
+21.2 Functional testing
+
+Validate:
+
+BOS and CHoCH detection.
+MSS confirmation.
+Liquidity sweep detection.
+OB formation and mitigation.
+Broken OB preservation.
+Breaker conversion.
+FVG creation and filling.
+iFVG conversion.
+Session boundaries.
+DST transitions.
+Daily/weekly/monthly levels.
+Multi-timeframe synchronization.
+Dashboard values.
+Alert behavior.
+21.3 Repainting tests
+
+Evaluate:
+
+Historical versus realtime behavior.
+Confirmed versus developing signals.
+Pivot confirmation delays.
+Higher-timeframe candle transitions.
+Intrabar changes.
+Reload consistency.
+21.4 Edge-case tests
+
+Include:
+
+Insufficient historical bars.
+Market gaps.
+Zero-range candles.
+Illiquid instruments.
+Timeframe changes.
+Symbols with different tick sizes.
+Markets with nonstandard sessions.
+DST changes.
+High-volatility events.
+Extended historical charts.
+21.5 Testing instruments
+
+Use representative test cases:
+
+XAUUSD.
+EURUSD.
+GBPUSD.
+BTCUSD.
+NASDAQ-related instruments.
+
+For XAUUSD, explicitly test:
+
+Asian session liquidity.
+London session sweeps.
+New York reversals.
+Higher-timeframe order blocks.
+FVG and iFVG interactions.
+
+Do not claim empirical performance without actual testing.
+
+22. DEVELOPMENT EXECUTION PROTOCOL
+
+Do not immediately generate thousands of lines of Pine Script.
+
+Follow this sequence.
+
+Phase 1: Requirements analysis
+
+Review every requirement.
+
+Identify:
+
+Technical dependencies.
+Ambiguous trading definitions.
+Pine Script limitations.
+Performance risks.
+Potential repainting issues.
+Object-management requirements.
+
+Where necessary, propose explicit, configurable rules.
+
+Phase 2: System architecture
+
+Present:
+
+Module architecture.
+State-management design.
+Data structures.
+Object-retention design.
+Multi-timeframe approach.
+Signal-confirmation rules.
+Rendering strategy.
+Phase 3: Core implementation
+
+Develop:
+
+Market structure.
+Liquidity.
+Order blocks.
+FVG.
+iFVG.
+Phase 4: Context implementation
+
+Add:
+
+Sessions.
+Kill zones.
+Daily/weekly/monthly levels.
+Price action.
+Premium/discount.
+MTF analysis.
+Phase 5: Intelligence layer
+
+Add:
+
+Confluence scoring.
+Setup detection.
+Alerts.
+Phase 6: Premium UI
+
+Add:
+
+Themes.
+Dashboard.
+Smart Clean Chart Mode.
+Historical object styling.
+Phase 7: Optimization and testing
+
+Perform:
+
+Code review.
+Compilation checks.
+Logic verification.
+Repainting assessment.
+Performance optimization.
+Regression testing.
+Phase 8: Final delivery
+
+Deliver:
+
+Complete Pine Script v6 source code.
+Configuration guide.
+Feature documentation.
+Trading concept definitions.
+Alert configuration instructions.
+Known limitations.
+Testing report.
+Commercial product description.
+Release version and changelog.
+
+Do not report successful TradingView compilation unless the code was actually compiled in TradingView or through a genuine compatible validation environment.
+
+23. ACCEPTANCE CRITERIA
+
+The indicator will be considered ready for release only when:
+
+All mandatory modules are implemented.
+Confirmed signals do not repaint.
+Historical broken order blocks remain visible within configured retention limits.
+FVG-to-iFVG transitions work correctly.
+Session calculations handle timezones and DST.
+Daily, weekly, and monthly levels are accurate.
+Market structure calculations are consistent.
+Alerts trigger according to documented rules.
+The dashboard reflects actual calculated data.
+User settings operate correctly.
+Drawing objects are managed safely.
+Performance is acceptable on representative charts.
+No known critical bugs remain.
+TradingView compilation is verified.
+Visual presentation meets the premium design requirements.
+
+A feature is not considered implemented merely because a setting or label exists.
+
+24. FINAL INSTRUCTIONS TO THE AI DEVELOPER
+
+You are developing a commercial product, not a demonstration script.
+
+Your priorities, in order, are:
+
+Analytical correctness.
+Non-repainting behavior.
+Reliable state management.
+Pine Script compatibility.
+Performance and stability.
+Historical object preservation.
+Visual clarity.
+Premium commercial appearance.
+
+Never sacrifice analytical correctness for attractive historical charts.
+
+Never fabricate signals or testing results.
+
+Never remove required functionality merely to shorten the code.
+
+Do not silently substitute simplified logic for requested advanced concepts.
+
+If technical constraints require compromises, document them and present the alternatives.
+
+Begin by producing the complete technical architecture, precise trading-rule definitions, feature dependency map, and implementation plan. Then proceed through the development phases systematically.
+
+My additional recommendations for your indicator
+
+Rahul, since you have been exploring TradingView indicators and XAUUSD trading strategies, I would add five features that could materially differentiate this product.
+
+Feature	Why it matters
+Liquidity Sweep Replay	Helps traders study historical liquidity sweeps and subsequent price reactions.
+Smart Zone Ranking	Ranks order blocks and FVGs based on displacement, structure, freshness, and proximity.
+Multi-Timeframe Confluence Map	Shows whether lower-timeframe setups align with higher-timeframe structure.
+Zone Lifecycle Visualization	Preserves the history of active, mitigated, broken, and inverted zones.
+XAUUSD Trading Preset	Provides configurable session, volatility, and ATR settings tailored for gold analysis.
+One particularly valuable feature: Smart Zone Ranking
+
+Imagine that the indicator detects:
+
+6 bullish order blocks.
+4 bearish order blocks.
+8 active FVGs.
+3 iFVGs.
+5 nearby liquidity levels.
+
+Displaying everything simultaneously would make the chart difficult to read.
+
+Instead, introduce a Smart Zone Ranking Engine that evaluates each zone using:
+
+Structural significance.
+Displacement strength.
+Liquidity interaction.
+Zone freshness.
+Higher-timeframe alignment.
+Distance from current price.
+
+The indicator could highlight the three highest-ranked relevant zones while retaining the others in a subdued historical view.
+
+This would improve usability without claiming that the highest-ranked zones are statistically more profitable.
+
+My final recommendation
+
+Build the product around three distinct layers:
+
+Layer 1: Market Intelligence
+ICT, SMC, market structure, liquidity, OB, FVG, iFVG, and key levels.
+
+Layer 2: Trading Intelligence
+Multi-timeframe bias, liquidity sweeps, confluence scoring, and setup confirmation.
+
+Layer 3: Premium Visual Experience
+Professional dashboard, intelligent chart decluttering, customizable themes, and historical zone tracking.
+
+The key differentiator should be this: The indicator should not simply draw ICT and SMC concepts. It should explain the current market structure visually, identify relevant liquidity and price zones, and help traders distinguish meaningful confluence from ordinary chart noise.
+
+That combination is a stronger commercial product proposition than visual styling alone.
